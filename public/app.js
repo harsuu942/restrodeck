@@ -3,6 +3,16 @@
  * High-performance, zero-dependency Vanilla JS
  */
 
+function escapeHtml(val) {
+  if (val === null || val === undefined) return "";
+  return String(val)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 // Native Multi-Tenant Resolver & Fetch Interceptor
 function getActiveTenantId() {
   const urlParams = new URLSearchParams(window.location.search);
@@ -18,21 +28,36 @@ function getActiveTenantId() {
 
 const activeTenantId = getActiveTenantId();
 const _nativeFetch = window.fetch;
-window.fetch = function(url, options) {
+window.fetch = async function(url, options) {
+  let reqUrl = url;
+  const reqOpts = options ? { ...options } : {};
   if (activeTenantId && activeTenantId !== "default") {
-    options = options || {};
-    options.headers = options.headers || {};
-    if (typeof options.headers === "object" && !(options.headers instanceof Headers)) {
-      options.headers["X-Tenant-ID"] = activeTenantId;
+    reqOpts.headers = reqOpts.headers ? { ...reqOpts.headers } : {};
+    if (typeof reqOpts.headers === "object" && !(reqOpts.headers instanceof Headers)) {
+      reqOpts.headers["X-Tenant-ID"] = activeTenantId;
     }
-    if (typeof url === "string" && url.startsWith("/api/")) {
-      const sep = url.includes("?") ? "&" : "?";
-      if (!url.includes("tenant=")) {
-        url = `${url}${sep}tenant=${encodeURIComponent(activeTenantId)}`;
+    if (typeof reqUrl === "string" && reqUrl.startsWith("/api/")) {
+      const sep = reqUrl.includes("?") ? "&" : "?";
+      if (!reqUrl.includes("tenant=")) {
+        reqUrl = `${reqUrl}${sep}tenant=${encodeURIComponent(activeTenantId)}`;
       }
     }
   }
-  return _nativeFetch(url, options);
+  const res = await _nativeFetch(reqUrl, reqOpts);
+  if (res.status === 403 && typeof reqUrl === "string" && reqUrl.startsWith("/api/") && !reqUrl.includes("/api/auth/")) {
+    const cloned = res.clone();
+    try {
+      const body = await cloned.json();
+      if (body && body.error === "MANAGER_PIN_REQUIRED") {
+        openManagerPinModal(() => {
+          _nativeFetch(reqUrl, reqOpts).then(() => {
+            if (typeof loadInitialData === "function") loadInitialData();
+          });
+        });
+      }
+    } catch (e) {}
+  }
+  return res;
 };
 
 // Global State
@@ -54,6 +79,7 @@ const state = {
   purchase_orders: [],
   aggregators: {},
   currentRole: "cashier",
+  sessionRole: "staff",
   currentReport: "sales_items",
   audioCtx: null,
   serverVersion: 1,
@@ -402,10 +428,162 @@ function showDeactivatedScreen(data) {
   }
 }
 
-// Fetch Initial State from Server (with instant offline fallback)
-async function loadInitialData() {
+let _pendingManagerCallback = null;
+
+function showPosLoginModal(demoAvailable = false) {
+  const modal = document.getElementById("modal-pos-login");
+  const demoBtn = document.getElementById("btn-pos-demo-enter");
+  const errEl = document.getElementById("pos-login-error");
+  if (errEl) errEl.classList.add("hidden");
+  if (demoBtn) {
+    if (demoAvailable) {
+      demoBtn.classList.remove("hidden");
+    } else {
+      demoBtn.classList.add("hidden");
+    }
+  }
+  if (modal) {
+    modal.style.display = "flex";
+    const pinInput = document.getElementById("pos-login-pin");
+    if (pinInput) setTimeout(() => pinInput.focus(), 60);
+  }
+}
+
+function hidePosLoginModal() {
+  const modal = document.getElementById("modal-pos-login");
+  if (modal) modal.style.display = "none";
+}
+
+async function submitPosLogin(e) {
+  e.preventDefault();
+  const pinInput = document.getElementById("pos-login-pin");
+  const errEl = document.getElementById("pos-login-error");
+  if (errEl) errEl.classList.add("hidden");
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin: pinInput ? pinInput.value.trim() : "" })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      if (pinInput) pinInput.value = "";
+      state.sessionRole = data.role || "staff";
+      hidePosLoginModal();
+      await bootstrapPosAfterAuth();
+    } else if (errEl) {
+      errEl.innerText = data.message || "Invalid Staff or Manager PIN.";
+      errEl.classList.remove("hidden");
+    }
+  } catch (err) {
+    if (errEl) {
+      errEl.innerText = "Network error verifying PIN.";
+      errEl.classList.remove("hidden");
+    }
+  }
+}
+
+async function enterInteractiveDemo() {
+  try {
+    const res = await fetch("/api/auth/demo-session", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    if (res.ok) {
+      hidePosLoginModal();
+      await bootstrapPosAfterAuth();
+    }
+  } catch (err) {
+    console.error("Failed to enter demo session:", err);
+  }
+}
+
+async function lockPosTerminal() {
+  try {
+    await fetch("/api/auth/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  } catch (e) {}
+  state.sessionRole = "staff";
+  showPosLoginModal(activeTenantId === "default");
+}
+
+function openManagerPinModal(onAuthorized = null) {
+  _pendingManagerCallback = onAuthorized;
+  const errEl = document.getElementById("manager-pin-error");
+  const inputEl = document.getElementById("manager-elevate-pin");
+  if (errEl) errEl.classList.add("hidden");
+  if (inputEl) inputEl.value = "";
+  const modal = document.getElementById("modal-manager-pin");
+  if (modal) {
+    modal.style.display = "flex";
+    if (inputEl) setTimeout(() => inputEl.focus(), 60);
+  }
+}
+
+function closeManagerPinModal() {
+  _pendingManagerCallback = null;
+  const modal = document.getElementById("modal-manager-pin");
+  if (modal) modal.style.display = "none";
+}
+
+async function submitManagerPin(e) {
+  e.preventDefault();
+  const inputEl = document.getElementById("manager-elevate-pin");
+  const errEl = document.getElementById("manager-pin-error");
+  if (errEl) errEl.classList.add("hidden");
+  try {
+    const res = await fetch("/api/auth/elevate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin: inputEl ? inputEl.value.trim() : "" })
+    });
+    const data = await res.json();
+    if (res.ok && data.success) {
+      state.sessionRole = "manager";
+      const cb = _pendingManagerCallback;
+      closeManagerPinModal();
+      showToast("🔓 Manager Authorization Unlocked!");
+      if (typeof cb === "function") cb();
+    } else if (errEl) {
+      errEl.innerText = data.message || "Incorrect Manager PIN.";
+      errEl.classList.remove("hidden");
+    }
+  } catch (err) {
+    if (errEl) {
+      errEl.innerText = "Network error verifying Manager PIN.";
+      errEl.classList.remove("hidden");
+    }
+  }
+}
+
+async function bootstrapPosAfterAuth() {
+  const ok = await loadInitialData();
+  if (ok === false) return;
+  renderCategoryPills();
+  renderTables();
+  renderMenu();
+  loadCartForTable(state.activeTableId);
+  renderKDS();
+  renderReports();
+  renderMockWhatsAppChat();
+  startLiveSync();
+}
+
+// Fetch Initial State from Server (with instant offline fallback for demo only)
+async function loadInitialData(allowDemoAutoStart = true) {
   try {
     const res = await fetch("/api/init", { cache: "no-store" });
+    if (res.status === 401) {
+      const errData = await res.json().catch(() => ({}));
+      if (errData.demo_available && allowDemoAutoStart) {
+        const demoRes = await fetch("/api/auth/demo-session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        });
+        if (demoRes.ok) {
+          return await loadInitialData(false);
+        }
+      }
+      showPosLoginModal(Boolean(errData.demo_available));
+      return false;
+    }
     if (res.status === 403) {
       const errData = await res.json().catch(() => ({}));
       showDeactivatedScreen(errData);
@@ -417,6 +595,7 @@ async function loadInitialData() {
       showDeactivatedScreen(data);
       return false;
     }
+    state.sessionRole = data.role || "staff";
     state.restaurant = data.restaurant;
     state.tables = data.tables;
     state.menu = data.menu;
@@ -430,6 +609,10 @@ async function loadInitialData() {
       state.categories = ["All", ...data.categories];
     }
   } catch (err) {
+    if (activeTenantId && activeTenantId !== "default") {
+      showPosLoginModal(false);
+      return false;
+    }
     console.warn("Using offline demo dataset:", err);
     state.restaurant = {
       name: "Spice Symphony Bistro & Cafe",
@@ -607,23 +790,15 @@ function updatePlanNavigationUI() {
 
 async function loadFranchiseBranches() {
   try {
-    const res = await fetch("/api/tenants/list");
+    const res = await fetch("/api/branches");
     if (!res.ok) return;
     const data = await res.json();
-    const tenants = data.tenants || [];
+    const sisterBranches = data.branches || [];
     const listEl = document.getElementById("branch-switcher-list");
     const currentLabel = document.getElementById("current-branch-label");
     const activeTid = getActiveTenantId();
 
-    const activeTenant = tenants.find(t => t.tenant_id === activeTid) || tenants[0];
-    const activeGroup = (activeTenant && activeTenant.franchise_group) ? activeTenant.franchise_group.toLowerCase() : (activeTid === "default" ? "spicesymphony" : "");
-    const brandName = (activeTenant && activeTenant.brand_name) ? activeTenant.brand_name : "Spice Symphony";
-
-    // Filter ONLY sister branches of the SAME Franchise Brand!
-    const sisterBranches = tenants.filter(t => {
-      const g = (t.franchise_group || (t.tenant_id === "default" ? "spicesymphony" : "")).toLowerCase();
-      return (activeGroup && g === activeGroup) || (t.tenant_id === activeTid);
-    });
+    const activeTenant = sisterBranches.find(t => t.tenant_id === activeTid) || sisterBranches[0];
 
     if (currentLabel && activeTenant) {
       const shortName = activeTenant.name.replace(/Spice Symphony|Bistro & Cafe|\(|\)/gi, "").trim();
@@ -639,9 +814,9 @@ async function loadFranchiseBranches() {
             <a href="${url}" class="flex items-center justify-between p-2 rounded-xl text-xs transition-colors ${isCurrent ? 'bg-purple-100 text-purple-950 font-black border border-purple-300' : 'hover:bg-slate-50 text-slate-700 font-bold'}">
               <div class="flex items-center space-x-2 truncate">
                 <i class="fa-solid fa-store ${isCurrent ? 'text-purple-700' : 'text-slate-400'} text-xs"></i>
-                <span class="truncate">${t.name}</span>
+                <span class="truncate">${escapeHtml(t.name)}</span>
               </div>
-              ${isCurrent ? '<span class="text-[9px] bg-purple-600 text-white px-1.5 py-0.2 rounded font-black shrink-0">ACTIVE</span>' : '<span class="text-[10px] text-slate-400 shrink-0 font-mono">₹' + (t.revenue || 0) + '</span>'}
+              ${isCurrent ? '<span class="text-[9px] bg-purple-600 text-white px-1.5 py-0.2 rounded font-black shrink-0">ACTIVE</span>' : '<span class="text-[10px] text-slate-400 shrink-0 font-mono">₹' + Number(t.revenue || 0) + '</span>'}
             </a>
           `;
         }).join("");
@@ -971,7 +1146,7 @@ function renderTables() {
       <div class="flex items-center justify-between w-full">
         <div class="flex items-center space-x-1.5 truncate pr-1">
           <i class="${typeIcon} text-xs shrink-0"></i>
-          <span class="font-extrabold text-xs text-slate-900 tracking-tight whitespace-nowrap">${displayName}</span>
+          <span class="font-extrabold text-xs text-slate-900 tracking-tight whitespace-nowrap">${escapeHtml(displayName)}</span>
         </div>
         <div class="shrink-0">
           ${statusPillHtml}
@@ -1101,7 +1276,7 @@ function renderCategoryPills() {
         ? "bg-slate-900 text-white shadow-xs" 
         : "bg-slate-100 hover:bg-slate-200/80 text-slate-700 border border-slate-200/60"
     }`;
-    btn.innerHTML = `<i class="${iconClass} text-[11px] ${isSelected ? 'text-white' : 'text-slate-500'}"></i><span>${cat}</span>`;
+    btn.innerHTML = `<i class="${iconClass} text-[11px] ${isSelected ? 'text-white' : 'text-slate-500'}"></i><span>${escapeHtml(cat)}</span>`;
     btn.onclick = () => {
       state.selectedCategory = cat;
       renderCategoryPills();
@@ -1209,12 +1384,12 @@ function renderMenu() {
         <div class="flex items-start justify-between mb-1.5">
           <div class="flex items-center space-x-1.5">
             ${vegIcon}
-            <span class="text-[10px] font-bold text-slate-400 uppercase tracking-wider">${item.category}</span>
+            <span class="text-[10px] font-bold text-slate-400 uppercase tracking-wider">${escapeHtml(item.category)}</span>
           </div>
-          <span class="text-xs font-black font-mono text-slate-900">₹ ${item.price}</span>
+          <span class="text-xs font-black font-mono text-slate-900">₹ ${Number(item.price || 0)}</span>
         </div>
-        <h4 class="font-bold text-xs text-slate-800 group-hover:text-emerald-700 transition-colors leading-tight line-clamp-1">${item.name}</h4>
-        <p class="text-[11px] text-slate-400 line-clamp-1 mt-0.5">${item.description || ''}</p>
+        <h4 class="font-bold text-xs text-slate-800 group-hover:text-emerald-700 transition-colors leading-tight line-clamp-1">${escapeHtml(item.name)}</h4>
+        <p class="text-[11px] text-slate-400 line-clamp-1 mt-0.5">${escapeHtml(item.description || '')}</p>
       </div>
 
       <div class="mt-3 pt-2 border-t border-slate-100 flex items-center justify-between gap-1.5">
@@ -1633,12 +1808,12 @@ function renderCart() {
                 <h5 class="text-xs font-bold text-slate-800 leading-tight">${item.name}</h5>
               </div>
               <div class="flex items-center space-x-2 mt-1">
-                <span class="text-[10px] font-mono text-slate-500 font-semibold">₹ ${item.price} each</span>
+                <span class="text-[10px] font-mono text-slate-500 font-semibold">₹ ${Number(item.price || 0)} each</span>
                 <span class="text-[9px] bg-emerald-100 text-emerald-800 font-bold px-1.5 py-0.2 rounded border border-emerald-300">
                   <i class="fa-solid fa-check text-[8px] mr-0.5"></i>In Kitchen
                 </span>
               </div>
-              ${item.notes ? `<div class="text-[10px] text-amber-700 font-medium italic mt-1">Note: ${item.notes}</div>` : ''}
+              ${item.notes ? `<div class="text-[10px] text-amber-700 font-medium italic mt-1">Note: ${escapeHtml(item.notes)}</div>` : ''}
             </div>
             
             <div class="flex flex-col items-end space-y-1.5">
@@ -1689,8 +1864,8 @@ function renderCart() {
         <div class="p-2.5 rounded-xl bg-amber-50/50 border border-amber-200 hover:border-amber-300 transition-all">
           <div class="flex items-start justify-between">
             <div class="flex-1 pr-2">
-              <h5 class="text-xs font-bold text-slate-800 leading-tight">${item.name}</h5>
-              <span class="text-[10px] font-mono text-slate-500 font-semibold">₹ ${item.price} each</span>
+              <h5 class="text-xs font-bold text-slate-800 leading-tight">${escapeHtml(item.name)}</h5>
+              <span class="text-[10px] font-mono text-slate-500 font-semibold">₹ ${Number(item.price || 0)} each</span>
             </div>
             <div class="flex flex-col items-end space-y-1.5">
               <span class="font-bold text-xs font-mono text-slate-900">₹ ${itemTotal.toFixed(2)}</span>
@@ -1700,7 +1875,7 @@ function renderCart() {
                   <span class="px-1.5 text-xs font-bold font-mono text-slate-900">${item.qty}</span>
                   <button onclick="updateCartItemQty(${index}, 1)" title="Increase quantity" class="px-2 py-0.5 text-xs text-slate-700 hover:text-emerald-600 hover:bg-emerald-50 font-black cursor-pointer rounded-r-lg">+</button>
                 </div>
-                <button onclick="deleteDraftItem(${index})" title="Delete ${item.name}" class="bg-rose-50 hover:bg-rose-600 text-rose-600 hover:text-white border border-rose-200 hover:border-rose-600 p-1.5 rounded-lg transition-all active:scale-95 cursor-pointer shadow-2xs flex items-center justify-center">
+                <button onclick="deleteDraftItem(${index})" title="Delete ${escapeHtml(item.name)}" class="bg-rose-50 hover:bg-rose-600 text-rose-600 hover:text-white border border-rose-200 hover:border-rose-600 p-1.5 rounded-lg transition-all active:scale-95 cursor-pointer shadow-2xs flex items-center justify-center">
                   <i class="fa-solid fa-trash-can text-xs"></i>
                 </button>
               </div>
@@ -1709,7 +1884,7 @@ function renderCart() {
           <div class="mt-2 space-y-1.5">
             <div class="flex items-center space-x-1.5 bg-white px-2.5 py-1 rounded-lg border border-amber-200 focus-within:border-amber-500 focus-within:ring-1 focus-within:ring-amber-400">
               <i class="fa-solid fa-pen text-[9px] text-amber-500 shrink-0"></i>
-              <input id="draft-notes-${index}" type="text" value="${item.notes || ''}" oninput="updateCartItemNotes(${index}, this.value)" placeholder="Kitchen instruction (e.g. less spicy, crispy)..." class="w-full bg-transparent text-[11px] font-medium text-slate-800 placeholder-slate-400 focus:outline-none">
+              <input id="draft-notes-${index}" type="text" value="${escapeHtml(item.notes || '')}" oninput="updateCartItemNotes(${index}, this.value)" placeholder="Kitchen instruction (e.g. less spicy, crispy)..." class="w-full bg-transparent text-[11px] font-medium text-slate-800 placeholder-slate-400 focus:outline-none">
             </div>
             <!-- Quick 1-tap instruction chips -->
             <div class="flex flex-wrap gap-1">
@@ -1984,10 +2159,12 @@ function openSettlePaymentModal() {
   if (modalItemsSummary) modalItemsSummary.innerText = `${items.length} item(s) in order`;
   if (modalTotalAmount) modalTotalAmount.innerText = `₹ ${total.toFixed(2)}`;
 
-  // Dynamic UPI QR with exact order total and table reference
+  // Dynamic UPI QR with exact order total and outlet's configured UPI VPA
   const qrImg = document.querySelector("#upi-qr-box img");
   if (qrImg) {
-    const upiUrl = `upi://pay?pa=spicesymphony@okhdfcbank&pn=Spice%20Symphony&am=${total.toFixed(2)}&cu=INR&tn=Bill%20${encodeURIComponent(table.name)}`;
+    const vpa = (state.restaurant && state.restaurant.upi_vpa) || "spicesymphony@okhdfcbank";
+    const payName = encodeURIComponent((state.restaurant && state.restaurant.name) || "RestroDeck Outlet");
+    const upiUrl = `upi://pay?pa=${encodeURIComponent(vpa)}&pn=${payName}&am=${total.toFixed(2)}&cu=INR&tn=Bill%20${encodeURIComponent(table.name)}`;
     qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(upiUrl)}`;
     qrImg.alt = `UPI QR for ₹ ${total.toFixed(2)}`;
   }
@@ -2777,11 +2954,11 @@ function renderKDS() {
         <!-- DETAILS BAR: SERVER, CUSTOMER, PORTIONS -->
         <div class="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-600">
           <span class="font-bold flex items-center text-slate-700">
-            <i class="fa-solid fa-user-circle text-emerald-600 mr-1"></i>${o.server_name || 'Captain Rahul'}
+            <i class="fa-solid fa-user-circle text-emerald-600 mr-1"></i>${escapeHtml(o.server_name || 'Captain Rahul')}
           </span>
           ${o.customer_phone ? `
           <span class="text-slate-500 font-mono text-[10px]">
-            <i class="fa-solid fa-phone text-slate-400 mr-0.5"></i>${o.customer_name ? o.customer_name.slice(0, 10) + ' • ' : ''}${o.customer_phone}
+            <i class="fa-solid fa-phone text-slate-400 mr-0.5"></i>${o.customer_name ? escapeHtml(o.customer_name.slice(0, 10)) + ' • ' : ''}${escapeHtml(o.customer_phone)}
           </span>` : ''}
           <span class="font-black text-slate-800 bg-slate-200/70 px-1.5 py-0.5 rounded text-[10px]">
             📦 ${(o.items || []).length} items (${totalPortions} portions)
@@ -2792,7 +2969,7 @@ function renderKDS() {
         ${o.notes ? `
         <div class="mx-3 mt-2 p-2 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-950 font-bold flex items-center space-x-1.5">
           <i class="fa-solid fa-comment-dots text-rose-600 text-sm"></i>
-          <span>Kitchen Note: ${o.notes}</span>
+          <span>Kitchen Note: ${escapeHtml(o.notes)}</span>
         </div>` : ''}
 
         <!-- ITEMS CHECKLIST -->
@@ -3176,7 +3353,9 @@ function proceedToKioskPayment() {
   // Generate Dynamic UPI QR Code
   const qrImg = document.getElementById("kiosk-upi-qr-image");
   if (qrImg) {
-    const upiUri = `upi://pay?pa=spicebistro@icici&pn=Spice%20Symphony&am=${total}&cu=INR&tn=Kiosk%20Order`;
+    const vpa = (state.restaurant && state.restaurant.upi_vpa) || "spicesymphony@okhdfcbank";
+    const payName = encodeURIComponent((state.restaurant && state.restaurant.name) || "RestroDeck Outlet");
+    const upiUri = `upi://pay?pa=${encodeURIComponent(vpa)}&pn=${payName}&am=${total.toFixed(2)}&cu=INR&tn=Kiosk%20Order`;
     qrImg.src = `https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=${encodeURIComponent(upiUri)}`;
   }
 
@@ -3580,9 +3759,9 @@ function addWhatsAppMessageToMockChat(msg) {
     const bubble = document.createElement("div");
     bubble.className = "self-end max-w-[85%] bg-[#DCF8C6] p-2 rounded-lg rounded-tr-none shadow-xs text-xs space-y-0.5";
     bubble.innerHTML = `
-      <p class="text-[11px] text-slate-900 leading-snug">${msg.text}</p>
+      <p class="text-[11px] text-slate-900 leading-snug">${escapeHtml(msg.text)}</p>
       <span class="text-[9px] text-slate-500 flex items-center justify-end space-x-1">
-        <span>${msg.time}</span>
+        <span>${escapeHtml(msg.time)}</span>
         <i class="fa-solid fa-check-double text-blue-500 text-[9px]"></i>
       </span>
     `;
@@ -3591,18 +3770,18 @@ function addWhatsAppMessageToMockChat(msg) {
     const bubble = document.createElement("div");
     bubble.className = "self-start max-w-[88%] bg-white p-2.5 rounded-lg rounded-tl-none shadow-xs text-xs space-y-1.5 border border-slate-200 animate-in fade-in duration-200";
     
-    // Replace *bold* with <strong>
-    const formattedText = msg.text
+    // Escape HTML first, then replace *bold* with <strong> safely
+    const formattedText = escapeHtml(msg.text)
       .replace(/\*(.*?)\*/g, '<strong>$1</strong>')
       .replace(/\n/g, '<br/>');
 
     bubble.innerHTML = `
       <div class="flex items-center space-x-1 text-emerald-700 font-bold text-[10px]">
         <i class="fa-solid fa-sparkles"></i>
-        <span>${msg.title || 'RestroDeck AI Concierge'}</span>
+        <span>${escapeHtml(msg.title || 'RestroDeck AI Concierge')}</span>
       </div>
       <p class="text-[11px] text-slate-800 leading-snug font-medium">${formattedText}</p>
-      <span class="text-[9px] text-slate-400 block text-right">${msg.time}</span>
+      <span class="text-[9px] text-slate-400 block text-right">${escapeHtml(msg.time)}</span>
     `;
     stream.appendChild(bubble);
   } else if (msg.type === "bill") {
@@ -3610,12 +3789,12 @@ function addWhatsAppMessageToMockChat(msg) {
     bubble.className = "self-start max-w-[90%] bg-white p-2.5 rounded-lg rounded-tl-none shadow-xs text-xs space-y-1.5 border border-emerald-300";
     bubble.innerHTML = `
       <div class="flex items-center justify-between border-b border-slate-200 pb-1">
-        <span class="font-bold text-xs text-slate-900">Spice Symphony Digital Invoice</span>
+        <span class="font-bold text-xs text-slate-900">${escapeHtml((state.restaurant && state.restaurant.name) || 'RestroDeck')} Digital Invoice</span>
         <span class="text-[9px] bg-emerald-100 text-emerald-800 font-bold px-1 rounded">PAID</span>
       </div>
       <div class="text-[10px] space-y-0.5 text-slate-600 font-mono">
-        <div>Bill #${msg.order_id} • Table 2</div>
-        <div class="font-bold text-slate-900 text-xs">Total Paid: ₹ ${msg.total} (via UPI)</div>
+        <div>Bill #${escapeHtml(msg.order_id)} • Table 2</div>
+        <div class="font-bold text-slate-900 text-xs">Total Paid: ₹ ${Number(msg.total || 0)} (via UPI)</div>
       </div>
       <div class="bg-slate-50 p-1.5 rounded border border-slate-200 text-[10px] text-slate-600">
         📄 <a href="#" class="text-blue-600 font-semibold underline">Download GST Tax Invoice (PDF)</a>
@@ -3658,23 +3837,23 @@ function renderInventory() {
       row.className = "hover:bg-slate-50 transition-colors";
       row.innerHTML = `
         <td class="py-3 px-4">
-          <div class="font-bold text-slate-900">${item.name}</div>
-          <span class="text-[10px] text-slate-400 font-semibold uppercase tracking-wider">${item.category}</span>
+          <div class="font-bold text-slate-900">${escapeHtml(item.name)}</div>
+          <span class="text-[10px] text-slate-400 font-semibold uppercase tracking-wider">${escapeHtml(item.category)}</span>
         </td>
-        <td class="py-3 px-4 font-semibold text-slate-600">${item.supplier}</td>
+        <td class="py-3 px-4 font-semibold text-slate-600">${escapeHtml(item.supplier)}</td>
         <td class="py-3 px-4">
           <div class="flex items-center space-x-2">
-            <span class="font-bold font-mono text-slate-900">${item.current_stock} ${item.unit}</span>
+            <span class="font-bold font-mono text-slate-900">${Number(item.current_stock || 0)} ${escapeHtml(item.unit)}</span>
             <div class="w-16 h-1.5 bg-slate-200 rounded-full overflow-hidden">
               <div class="h-full ${isLow ? 'bg-amber-500' : 'bg-emerald-500'}" style="width: ${percent}%"></div>
             </div>
           </div>
-          <span class="text-[10px] text-slate-400">Min: ${item.min_stock} ${item.unit}</span>
+          <span class="text-[10px] text-slate-400">Min: ${Number(item.min_stock || 0)} ${escapeHtml(item.unit)}</span>
         </td>
         <td class="py-3 px-4 font-mono text-slate-700 font-bold">
-          ${(item.min_stock * 0.4).toFixed(1)} ${item.unit}
+          ${(item.min_stock * 0.4).toFixed(1)} ${escapeHtml(item.unit)}
         </td>
-        <td class="py-3 px-4 font-mono font-bold text-slate-900">₹ ${item.unit_cost}/${item.unit}</td>
+        <td class="py-3 px-4 font-mono font-bold text-slate-900">₹ ${Number(item.unit_cost || 0)}/${escapeHtml(item.unit)}</td>
         <td class="py-3 px-4">
           ${is86 
             ? `<span class="bg-rose-100 text-rose-800 font-black px-2 py-0.5 rounded text-[10px]">86 SOLD OUT</span>` 
@@ -3684,15 +3863,15 @@ function renderInventory() {
           }
         </td>
         <td class="py-3 px-4 text-center">
-          <button onclick="toggleInventory86('${item.id}')" class="px-2.5 py-1 rounded-lg text-[10px] font-black cursor-pointer transition-all active:scale-95 ${
+          <button onclick="toggleInventory86('${escapeHtml(item.id)}')" class="px-2.5 py-1 rounded-lg text-[10px] font-black cursor-pointer transition-all active:scale-95 ${
             is86 ? 'bg-rose-600 text-white' : 'bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-600 border border-slate-200'
           }">
             ${is86 ? 'Enable Dish' : 'Mark 86'}
           </button>
         </td>
         <td class="py-3 px-4 text-right">
-          <button onclick="quickRestockItem('${item.id}', 10)" class="bg-teal-50 hover:bg-teal-600 text-teal-800 hover:text-white border border-teal-200 text-[10px] font-bold px-2 py-1 rounded-lg transition-all cursor-pointer shadow-2xs">
-            +10 ${item.unit}
+          <button onclick="quickRestockItem('${escapeHtml(item.id)}', 10)" class="bg-teal-50 hover:bg-teal-600 text-teal-800 hover:text-white border border-teal-200 text-[10px] font-bold px-2 py-1 rounded-lg transition-all cursor-pointer shadow-2xs">
+            +10 ${escapeHtml(item.unit)}
           </button>
         </td>
       `;
@@ -3715,12 +3894,12 @@ function renderInventory() {
         : `<span class="bg-amber-100 text-amber-800 font-bold px-2 py-0.5 rounded text-[10px]">PENDING APPROVAL</span>`;
 
       row.innerHTML = `
-        <td class="py-2.5 px-4 font-mono font-bold text-slate-900">${po.po_id}</td>
-        <td class="py-2.5 px-4 font-bold text-slate-700">${po.supplier}</td>
-        <td class="py-2.5 px-4 text-slate-600">${po.items}</td>
-        <td class="py-2.5 px-4 font-mono font-black text-slate-900">₹ ${po.amount}</td>
+        <td class="py-2.5 px-4 font-mono font-bold text-slate-900">${escapeHtml(po.po_id)}</td>
+        <td class="py-2.5 px-4 font-bold text-slate-700">${escapeHtml(po.supplier)}</td>
+        <td class="py-2.5 px-4 text-slate-600">${escapeHtml(po.items)}</td>
+        <td class="py-2.5 px-4 font-mono font-black text-slate-900">₹ ${Number(po.amount || 0)}</td>
         <td class="py-2.5 px-4">${statusBadge}</td>
-        <td class="py-2.5 px-4 text-right text-slate-500 font-medium">${po.eta}</td>
+        <td class="py-2.5 px-4 text-right text-slate-500 font-medium">${escapeHtml(po.eta)}</td>
       `;
       poContainer.appendChild(row);
     });
@@ -4186,12 +4365,12 @@ async function handleAIQuerySubmit() {
 
   if (input) input.value = "";
 
-  // Append user inquiry bubble
+  // Append user inquiry bubble (escaped)
   const userBubble = document.createElement("div");
   userBubble.className = "flex justify-end";
   userBubble.innerHTML = `
     <div class="bg-purple-600 text-white text-xs font-bold px-4 py-2 rounded-2xl rounded-tr-none shadow-sm max-w-lg">
-      ${query}
+      ${escapeHtml(query)}
     </div>
   `;
   stream.appendChild(userBubble);
@@ -4214,8 +4393,8 @@ async function handleAIQuerySubmit() {
     const resp = data.response || {};
     const highlightsHtml = (resp.highlights || []).map(h => `
       <div class="bg-purple-50 p-2.5 rounded-xl border border-purple-100">
-        <span class="text-[10px] text-purple-700 font-bold uppercase tracking-wider block">${h.label}</span>
-        <span class="text-xs font-black text-slate-900 mt-0.5 block">${h.value}</span>
+        <span class="text-[10px] text-purple-700 font-bold uppercase tracking-wider block">${escapeHtml(h.label)}</span>
+        <span class="text-xs font-black text-slate-900 mt-0.5 block">${escapeHtml(h.value)}</span>
       </div>
     `).join("");
 
@@ -4228,7 +4407,7 @@ async function handleAIQuerySubmit() {
         </span>
         <span class="text-[9px] bg-purple-100 text-purple-800 font-black px-1.5 py-0.5 rounded">VERIFIED INSIGHT</span>
       </div>
-      <p class="text-xs text-slate-800 leading-relaxed font-medium">${resp.answer}</p>
+      <p class="text-xs text-slate-800 leading-relaxed font-medium">${escapeHtml(resp.answer)}</p>
       ${highlightsHtml ? `<div class="grid grid-cols-1 sm:grid-cols-3 gap-2">${highlightsHtml}</div>` : ''}
     `;
     stream.appendChild(answerCard);
@@ -4302,6 +4481,10 @@ function updateRoleUI(role) {
 }
 
 function switchTerminalRole(role) {
+  if (role === "owner" && state.sessionRole !== "manager" && state.sessionRole !== "superadmin") {
+    openManagerPinModal(() => switchTerminalRole("owner"));
+    return;
+  }
   state.currentRole = role;
   updateRoleUI(role);
 
@@ -4387,7 +4570,7 @@ function showToast(msg) {
   toast.className = "bg-slate-900 text-white text-xs font-semibold px-4 py-2.5 rounded-xl shadow-xl border border-slate-700 flex items-center space-x-2 animate-in fade-in slide-in-from-bottom-2 duration-200 pointer-events-auto";
   toast.innerHTML = `
     <i class="fa-solid fa-circle-check text-brand-400"></i>
-    <span>${msg}</span>
+    <span>${escapeHtml(msg)}</span>
   `;
   container.appendChild(toast);
 

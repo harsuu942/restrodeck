@@ -8,4 +8,8 @@ services:
     envVars:
       - key: PYTHONUNBUFFERED
         value: "1"
+      - key: RESTRODECK_SESSION_SECRET
+        generateValue: true
+      - key: RESTRODECK_ADMIN_PASSWORD
+        sync: false
 

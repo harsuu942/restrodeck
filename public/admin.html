@@ -54,9 +54,40 @@
           <i class="fa-solid fa-plus text-sm"></i>
           <span>Add New Restaurant</span>
         </button>
+        <button id="btn-admin-logout" onclick="handleAdminLogout()" class="hidden items-center space-x-1.5 text-xs font-bold text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-2.5 rounded-xl transition-colors cursor-pointer" title="Lock SuperAdmin Session">
+          <i class="fa-solid fa-right-from-bracket text-rose-400"></i>
+          <span class="hidden md:inline">Sign Out</span>
+        </button>
       </div>
     </div>
   </header>
+
+  <!-- SUPERADMIN LOGIN GATE OVERLAY -->
+  <div id="admin-login-overlay" class="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-md flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full p-7 shadow-2xl space-y-5">
+      <div class="flex items-center space-x-3">
+        <div class="w-11 h-11 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 text-xl">
+          <i class="fa-solid fa-shield-halved"></i>
+        </div>
+        <div>
+          <h2 class="font-black text-lg text-white">SuperAdmin Authentication</h2>
+          <p class="text-xs text-slate-400">Protected Multi-Tenant Controller • Login required</p>
+        </div>
+      </div>
+
+      <form onsubmit="handleAdminLogin(event)" class="space-y-4">
+        <div>
+          <label class="block text-xs font-bold text-slate-300 mb-1.5">SuperAdmin Password</label>
+          <input type="password" id="admin-login-password" required autocomplete="current-password" placeholder="Enter SuperAdmin password" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-emerald-500">
+        </div>
+        <p id="admin-login-error" class="hidden text-xs font-bold text-rose-400 bg-rose-950/50 border border-rose-800/70 rounded-xl px-3 py-2"></p>
+        <button type="submit" id="btn-admin-login" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-black text-sm py-3 rounded-xl shadow-lg shadow-emerald-600/20 transition-all flex items-center justify-center space-x-2 cursor-pointer active:scale-95">
+          <i class="fa-solid fa-unlock-keyhole"></i>
+          <span>Unlock SuperAdmin Console</span>
+        </button>
+      </form>
+    </div>
+  </div>
 
   <!-- MAIN BODY -->
   <main class="flex-1 max-w-7xl w-full mx-auto p-6 space-y-6">
@@ -204,6 +235,17 @@
           <input type="text" id="prov-brand-name" placeholder="e.g. Royal Chai House" class="w-full bg-slate-950 border border-purple-500/50 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-purple-400">
         </div>
 
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-bold text-slate-300 mb-1">POS Staff PIN *</label>
+            <input type="text" id="prov-staff-pin" value="1234" minlength="4" maxlength="12" placeholder="e.g. 1234" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500 font-mono">
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-300 mb-1">Manager Void/Owner PIN *</label>
+            <input type="text" id="prov-manager-pin" value="9999" minlength="4" maxlength="12" placeholder="e.g. 9999" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500 font-mono">
+          </div>
+        </div>
+
         <div>
           <label class="block text-xs font-bold text-slate-300 mb-1">Subscription Plan Tier *</label>
           <select id="prov-plan" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500 font-bold">
@@ -307,6 +349,17 @@
           </div>
         </div>
 
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-bold text-slate-300 mb-1">Reset Staff PIN (Optional)</label>
+            <input type="text" id="edit-staff-pin" minlength="4" maxlength="12" placeholder="Leave blank to keep existing" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 font-mono">
+          </div>
+          <div>
+            <label class="block text-xs font-bold text-slate-300 mb-1">Reset Manager PIN (Optional)</label>
+            <input type="text" id="edit-manager-pin" minlength="4" maxlength="12" placeholder="Leave blank to keep existing" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500 font-mono">
+          </div>
+        </div>
+
         <div class="pt-3 border-t border-slate-800 flex items-center justify-end space-x-2.5">
           <button type="button" onclick="closeEditModal()" class="px-4 py-2.5 text-xs font-bold text-slate-400 hover:text-white rounded-xl cursor-pointer">Cancel</button>
           <button type="submit" id="btn-submit-edit" class="bg-blue-600 hover:bg-blue-500 text-white font-black text-xs px-5 py-2.5 rounded-xl shadow-lg shadow-blue-600/20 transition-all flex items-center space-x-2 cursor-pointer active:scale-95">
@@ -321,13 +374,100 @@
   <script>
     let _allTenants = [];
 
+    function escapeHtml(val) {
+      if (val === null || val === undefined) return "";
+      return String(val)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function showAdminLoginOverlay() {
+      const overlay = document.getElementById("admin-login-overlay");
+      const logoutBtn = document.getElementById("btn-admin-logout");
+      if (overlay) {
+        overlay.classList.remove("hidden");
+        overlay.classList.add("flex");
+      }
+      if (logoutBtn) {
+        logoutBtn.classList.add("hidden");
+        logoutBtn.classList.remove("inline-flex");
+      }
+    }
+
+    function hideAdminLoginOverlay() {
+      const overlay = document.getElementById("admin-login-overlay");
+      const logoutBtn = document.getElementById("btn-admin-logout");
+      if (overlay) {
+        overlay.classList.add("hidden");
+        overlay.classList.remove("flex");
+      }
+      if (logoutBtn) {
+        logoutBtn.classList.remove("hidden");
+        logoutBtn.classList.add("inline-flex");
+      }
+    }
+
+    async function handleAdminLogin(e) {
+      e.preventDefault();
+      const pwInput = document.getElementById("admin-login-password");
+      const errEl = document.getElementById("admin-login-error");
+      const btn = document.getElementById("btn-admin-login");
+      if (errEl) errEl.classList.add("hidden");
+      btn.disabled = true;
+      btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>Verifying...</span>`;
+      try {
+        const res = await fetch("/api/admin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: pwInput ? pwInput.value : "" })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          if (pwInput) pwInput.value = "";
+          hideAdminLoginOverlay();
+          await fetchTenants();
+        } else {
+          if (errEl) {
+            errEl.innerText = data.message || "Invalid SuperAdmin password.";
+            errEl.classList.remove("hidden");
+          }
+        }
+      } catch (err) {
+        if (errEl) {
+          errEl.innerText = "Network error connecting to server.";
+          errEl.classList.remove("hidden");
+        }
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = `<i class="fa-solid fa-unlock-keyhole"></i><span>Unlock SuperAdmin Console</span>`;
+      }
+    }
+
+    async function handleAdminLogout() {
+      try {
+        await fetch("/api/admin/logout", { method: "POST" });
+      } catch (e) {}
+      _allTenants = [];
+      const tbody = document.getElementById("tenants-table-body");
+      if (tbody) tbody.innerHTML = `<tr><td colspan="9" class="py-10 text-center text-slate-500">Locked</td></tr>`;
+      showAdminLoginOverlay();
+    }
+
     async function fetchTenants() {
       const icon = document.getElementById("refresh-icon");
       if (icon) icon.classList.add("fa-spin");
       try {
         const res = await fetch("/api/tenants/list");
+        if (res.status === 401) {
+          showAdminLoginOverlay();
+          return;
+        }
         const data = await res.json();
         if (data.success && data.tenants) {
+          hideAdminLoginOverlay();
           _allTenants = data.tenants;
           updateFranchiseGroupOptions(data.tenants);
           renderTenants(data.tenants);
@@ -354,7 +494,9 @@
 
       let html = `<option value="">Standalone / Independent Outlet</option>`;
       groupMap.forEach((info, grp) => {
-        html += `<option value="${grp}" data-brand="${info.brand_name}">👑 ${info.brand_name} Chain (${info.count} ${info.count === 1 ? 'branch' : 'branches'})</option>`;
+        const safeGrp = escapeHtml(grp);
+        const safeBrand = escapeHtml(info.brand_name);
+        html += `<option value="${safeGrp}" data-brand="${safeBrand}">👑 ${safeBrand} Chain (${info.count} ${info.count === 1 ? 'branch' : 'branches'})</option>`;
       });
       html += `<option value="__new__">+ Create New Franchise Brand Chain...</option>`;
       select.innerHTML = html;
@@ -437,8 +579,16 @@
         const isActive = t.is_active !== false;
         if (isActive) activeCount++; else suspendedCount++;
 
-        const posUrl = t.tenant_id === 'default' ? '/pos' : `/pos?tenant=${t.tenant_id}`;
-        const waMsg = encodeURIComponent(`Hi ${t.name}, your RestroDeck Cloud POS terminal is ready!\n\nAccess Link: https://${t.tenant_id}.restrodeck.com/pos\nDirect Link: http://localhost:3000/pos?tenant=${t.tenant_id}\n\nYour staff can log in and punch orders table-side immediately.`);
+        const safeTid = escapeHtml(t.tenant_id);
+        const safeName = escapeHtml(t.name);
+        const safeAddr = escapeHtml(t.address || 'Address not configured');
+        const safePhone = escapeHtml(t.phone || 'N/A');
+        const safeUpi = escapeHtml(t.upi_vpa || 'UPI pending');
+        const safeGroup = escapeHtml(t.franchise_group || '');
+        const safeBrand = escapeHtml(t.brand_name || t.franchise_group || '');
+
+        const posUrl = t.tenant_id === 'default' ? '/pos' : `/pos?tenant=${encodeURIComponent(t.tenant_id)}`;
+        const waMsg = encodeURIComponent(`Hi ${t.name}, your RestroDeck Cloud POS terminal is ready!\n\nAccess Link: https://${t.tenant_id}.restrodeck.com/pos\nDirect Link: ${window.location.origin}/pos?tenant=${t.tenant_id}\n\nYour staff can log in and punch orders table-side immediately.`);
         const cleanPhone = (t.phone || '').replace(/[^0-9]/g, '');
 
         const plan = (t.plan || 'pro').toLowerCase();
@@ -448,7 +598,7 @@
             <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-950/80 text-emerald-400 border border-emerald-700/60 shadow-2xs">
               <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 mr-1 animate-pulse"></span>Live
             </span>
-            <button onclick="toggleTenantStatus('${t.tenant_id}', true, '${t.name.replace(/'/g, "\\'")}')" title="Deactivate POS & Login access" class="text-rose-400 hover:text-white bg-rose-950/50 hover:bg-rose-600 border border-rose-800/70 px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer">
+            <button data-action="toggle-status" data-tid="${safeTid}" data-active="true" title="Deactivate POS & Login access" class="text-rose-400 hover:text-white bg-rose-950/50 hover:bg-rose-600 border border-rose-800/70 px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer">
               <i class="fa-solid fa-ban text-[9px] mr-0.5"></i>Suspend
             </button>
           </div>
@@ -457,7 +607,7 @@
             <span class="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-950/80 text-rose-400 border border-rose-700/60 shadow-2xs">
               <span class="w-1.5 h-1.5 rounded-full bg-rose-500 mr-1"></span>Suspended
             </span>
-            <button onclick="toggleTenantStatus('${t.tenant_id}', false, '${t.name.replace(/'/g, "\\'")}')" title="Reactivate POS access" class="text-emerald-400 hover:text-white bg-emerald-950/60 hover:bg-emerald-600 border border-emerald-800/80 px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer">
+            <button data-action="toggle-status" data-tid="${safeTid}" data-active="false" title="Reactivate POS access" class="text-emerald-400 hover:text-white bg-emerald-950/60 hover:bg-emerald-600 border border-emerald-800/80 px-2 py-0.5 rounded-md text-[10px] font-bold transition-all cursor-pointer">
               <i class="fa-solid fa-play text-[9px] mr-0.5"></i>Activate
             </button>
           </div>
@@ -467,27 +617,27 @@
           <tr class="hover:bg-slate-800/40 transition-colors ${!isActive ? 'opacity-70 bg-rose-950/10' : ''}">
             <td class="py-4 px-5">
               <div class="font-bold text-white text-sm flex items-center space-x-1.5">
-                <span>${t.name}</span>
+                <span>${safeName}</span>
                 ${!isActive ? '<span class="text-[9px] bg-rose-900/80 text-rose-300 border border-rose-700 px-1.5 py-0.2 rounded font-black uppercase">LOCKED</span>' : ''}
               </div>
-              <div class="text-[11px] text-slate-400 truncate max-w-xs">${t.address || 'Address not configured'}</div>
+              <div class="text-[11px] text-slate-400 truncate max-w-xs">${safeAddr}</div>
               <div class="mt-1.5 flex items-center gap-1.5 flex-wrap">
                 ${t.franchise_group ? `
                   <span class="inline-flex items-center text-[10px] font-black px-2 py-0.5 rounded-md bg-purple-950/80 text-purple-300 border border-purple-800/70 shadow-2xs">
-                    <i class="fa-solid fa-crown text-[9px] mr-1 text-purple-400"></i>${t.brand_name || t.franchise_group} Chain
+                    <i class="fa-solid fa-crown text-[9px] mr-1 text-purple-400"></i>${safeBrand} Chain
                   </span>
-                  <button onclick="openAddBranchModal('${t.franchise_group}', '${(t.brand_name || t.franchise_group).replace(/'/g, "\\'")}')" class="text-[10px] font-bold text-emerald-400 hover:text-white bg-emerald-950/50 hover:bg-emerald-600 border border-emerald-800/60 px-2 py-0.5 rounded-md transition-all cursor-pointer flex items-center space-x-1" title="Add another sister branch to this brand">
+                  <button data-action="add-branch" data-group="${safeGroup}" data-brand="${safeBrand}" class="text-[10px] font-bold text-emerald-400 hover:text-white bg-emerald-950/50 hover:bg-emerald-600 border border-emerald-800/60 px-2 py-0.5 rounded-md transition-all cursor-pointer flex items-center space-x-1" title="Add another sister branch to this brand">
                     <i class="fa-solid fa-plus text-[9px]"></i>
                     <span>Add Branch</span>
                   </button>
-                  <button onclick="assignFranchiseGroupPrompt('${t.tenant_id}', '${t.name.replace(/'/g, "\\'")}')" class="text-[9px] text-slate-400 hover:text-white bg-slate-800/80 hover:bg-slate-700 px-1.5 py-0.5 rounded border border-slate-700" title="Edit or unlink brand">
+                  <button data-action="assign-group" data-tid="${safeTid}" class="text-[9px] text-slate-400 hover:text-white bg-slate-800/80 hover:bg-slate-700 px-1.5 py-0.5 rounded border border-slate-700" title="Edit or unlink brand">
                     <i class="fa-solid fa-pen text-[8px]"></i>
                   </button>
                 ` : `
                   <span class="inline-flex items-center text-[10px] font-medium px-2 py-0.5 rounded-md bg-slate-800/70 text-slate-400 border border-slate-700">
                     Standalone Outlet
                   </span>
-                  <button onclick="assignFranchiseGroupPrompt('${t.tenant_id}', '${t.name.replace(/'/g, "\\'")}')" class="text-[10px] font-bold text-purple-400 hover:text-white bg-purple-950/40 hover:bg-purple-700/60 border border-purple-800/50 px-2 py-0.5 rounded-md transition-all cursor-pointer flex items-center space-x-1" title="Associate this outlet with a Franchise Group">
+                  <button data-action="assign-group" data-tid="${safeTid}" class="text-[10px] font-bold text-purple-400 hover:text-white bg-purple-950/40 hover:bg-purple-700/60 border border-purple-800/50 px-2 py-0.5 rounded-md transition-all cursor-pointer flex items-center space-x-1" title="Associate this outlet with a Franchise Group">
                     <i class="fa-solid fa-link text-[8px]"></i>
                     <span>Link to Chain</span>
                   </button>
@@ -496,7 +646,7 @@
             </td>
             <td class="py-4 px-5">
               <span class="font-mono ${isActive ? 'text-emerald-400 bg-emerald-950/60 border-emerald-800/60' : 'text-rose-400 bg-rose-950/60 border-rose-800/60'} border px-2 py-0.5 rounded-md text-[11px]">
-                ${t.tenant_id}
+                ${safeTid}
               </span>
               ${t.is_default ? '<span class="ml-1 text-[9px] bg-slate-700 text-slate-300 px-1.5 py-0.2 rounded font-bold uppercase">Default</span>' : ''}
             </td>
@@ -504,37 +654,37 @@
               ${statusHtml}
             </td>
             <td class="py-4 px-5 text-center">
-              <select onchange="updateTenantPlan('${t.tenant_id}', this.value)" class="bg-slate-900 text-[11px] font-bold rounded-lg px-2.5 py-1 border ${plan === 'starter' ? 'text-slate-300 border-slate-700' : (plan === 'franchise' ? 'text-purple-300 border-purple-700' : 'text-emerald-400 border-emerald-700')} focus:outline-none cursor-pointer shadow-xs">
+              <select data-action="update-plan" data-tid="${safeTid}" class="bg-slate-900 text-[11px] font-bold rounded-lg px-2.5 py-1 border ${plan === 'starter' ? 'text-slate-300 border-slate-700' : (plan === 'franchise' ? 'text-purple-300 border-purple-700' : 'text-emerald-400 border-emerald-700')} focus:outline-none cursor-pointer shadow-xs">
                 <option value="starter" ${plan === 'starter' ? 'selected' : ''}>Starter (₹599)</option>
                 <option value="pro" ${plan === 'pro' ? 'selected' : ''}>Pro Core (₹799)</option>
                 <option value="franchise" ${plan === 'franchise' ? 'selected' : ''}>Franchise (₹1,499)</option>
               </select>
             </td>
             <td class="py-4 px-5">
-              <div class="font-medium text-slate-300">${t.phone || 'N/A'}</div>
-              <div class="text-[10px] text-slate-400 font-mono">${t.upi_vpa || 'UPI pending'}</div>
+              <div class="font-medium text-slate-300">${safePhone}</div>
+              <div class="text-[10px] text-slate-400 font-mono">${safeUpi}</div>
             </td>
             <td class="py-4 px-5 text-center font-bold text-slate-300">${t.tables_count || 0}</td>
             <td class="py-4 px-5 text-center font-bold text-white">${t.orders_count || 0}</td>
             <td class="py-4 px-5 text-right font-black text-emerald-400">₹ ${(t.revenue || 0).toLocaleString('en-IN')}</td>
             <td class="py-4 px-5 text-right space-x-1.5 whitespace-nowrap">
-              <button onclick="openEditModal('${t.tenant_id}')" class="inline-flex items-center space-x-1 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700 font-bold text-[11px] px-2.5 py-1.5 rounded-lg transition-transform active:scale-95 cursor-pointer" title="Edit Restaurant Profile">
+              <button data-action="edit-tenant" data-tid="${safeTid}" class="inline-flex items-center space-x-1 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white border border-slate-700 font-bold text-[11px] px-2.5 py-1.5 rounded-lg transition-transform active:scale-95 cursor-pointer" title="Edit Restaurant Profile">
                 <i class="fa-solid fa-pen-to-square text-[10px] text-blue-400"></i>
                 <span>Edit</span>
               </button>
               ${isActive ? `
-                <a href="${posUrl}" target="_blank" class="inline-flex items-center space-x-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] px-3 py-1.5 rounded-lg shadow-sm transition-transform active:scale-95">
+                <a href="${posUrl}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center space-x-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] px-3 py-1.5 rounded-lg shadow-sm transition-transform active:scale-95">
                   <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i>
                   <span>Open POS</span>
                 </a>
               ` : `
-                <a href="${posUrl}" target="_blank" title="Terminal is Suspended (Test Deactivated Screen)" class="inline-flex items-center space-x-1 bg-slate-800 hover:bg-slate-700 text-rose-400 border border-rose-800/80 font-bold text-[11px] px-3 py-1.5 rounded-lg shadow-sm transition-transform active:scale-95">
+                <a href="${posUrl}" target="_blank" rel="noopener noreferrer" title="Terminal is Suspended (Test Deactivated Screen)" class="inline-flex items-center space-x-1 bg-slate-800 hover:bg-slate-700 text-rose-400 border border-rose-800/80 font-bold text-[11px] px-3 py-1.5 rounded-lg shadow-sm transition-transform active:scale-95">
                   <i class="fa-solid fa-lock text-[10px]"></i>
                   <span>Locked POS</span>
                 </a>
               `}
               ${cleanPhone ? `
-                <a href="https://wa.me/${cleanPhone}?text=${waMsg}" target="_blank" title="Send WhatsApp Welcome Kit" class="inline-flex items-center justify-center bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 w-8 h-8 rounded-lg transition-colors">
+                <a href="https://wa.me/${cleanPhone}?text=${waMsg}" target="_blank" rel="noopener noreferrer" title="Send WhatsApp Welcome Kit" class="inline-flex items-center justify-center bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 w-8 h-8 rounded-lg transition-colors">
                   <i class="fa-brands fa-whatsapp text-sm"></i>
                 </a>
               ` : ''}
@@ -596,11 +746,15 @@
         });
         let html = `<option value="">Standalone / Independent Outlet</option>`;
         groupMap.forEach((brandName, grp) => {
-          html += `<option value="${grp}">👑 ${brandName} Chain</option>`;
+          html += `<option value="${escapeHtml(grp)}">👑 ${escapeHtml(brandName)} Chain</option>`;
         });
         editGroupSelect.innerHTML = html;
         editGroupSelect.value = t.franchise_group || "";
       }
+      const staffPinEl = document.getElementById("edit-staff-pin");
+      const mgrPinEl = document.getElementById("edit-manager-pin");
+      if (staffPinEl) staffPinEl.value = "";
+      if (mgrPinEl) mgrPinEl.value = "";
 
       const modal = document.getElementById("edit-modal");
       if (modal) {
@@ -644,7 +798,9 @@
         fssai: document.getElementById("edit-fssai").value.trim(),
         plan: franchiseGroup ? "franchise" : document.getElementById("edit-plan").value,
         franchise_group: franchiseGroup,
-        brand_name: brandName
+        brand_name: brandName,
+        staff_pin: (document.getElementById("edit-staff-pin")?.value || "").trim(),
+        manager_pin: (document.getElementById("edit-manager-pin")?.value || "").trim()
       };
 
       try {
@@ -707,7 +863,9 @@
         address: document.getElementById("prov-address").value.trim(),
         plan: franchiseGroup ? "franchise" : document.getElementById("prov-plan").value,
         franchise_group: franchiseGroup,
-        brand_name: brandName
+        brand_name: brandName,
+        staff_pin: (document.getElementById("prov-staff-pin")?.value || "").trim() || "1234",
+        manager_pin: (document.getElementById("prov-manager-pin")?.value || "").trim() || "9999"
       };
 
       try {
@@ -776,7 +934,34 @@
       }
     }
 
-    document.addEventListener("DOMContentLoaded", fetchTenants);
+    document.addEventListener("DOMContentLoaded", () => {
+      const tbody = document.getElementById("tenants-table-body");
+      if (tbody) {
+        tbody.addEventListener("click", (e) => {
+          const btn = e.target.closest("[data-action]");
+          if (!btn) return;
+          const action = btn.getAttribute("data-action");
+          const tid = btn.getAttribute("data-tid");
+          const tObj = _allTenants.find(item => item.tenant_id === tid);
+          if (action === "toggle-status") {
+            const isActive = btn.getAttribute("data-active") === "true";
+            toggleTenantStatus(tid, isActive, tObj ? tObj.name : tid);
+          } else if (action === "add-branch") {
+            openAddBranchModal(btn.getAttribute("data-group") || "", btn.getAttribute("data-brand") || "");
+          } else if (action === "assign-group") {
+            assignFranchiseGroupPrompt(tid, tObj ? tObj.name : tid);
+          } else if (action === "edit-tenant") {
+            openEditModal(tid);
+          }
+        });
+        tbody.addEventListener("change", (e) => {
+          const sel = e.target.closest("select[data-action='update-plan']");
+          if (!sel) return;
+          updateTenantPlan(sel.getAttribute("data-tid"), sel.value);
+        });
+      }
+      fetchTenants();
+    });
   </script>
 </body>
 </html>

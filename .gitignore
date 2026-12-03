@@ -12,6 +12,7 @@ __pycache__/
 # Scratch & Temporary
 scratch/
 *.log
+.session_secret
 
 # Editor directories
 .vscode/

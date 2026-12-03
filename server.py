@@ -5,15 +5,54 @@ Zero-dependency Python 3 HTTP & REST API server
 """
 
 import http.server
+import http.cookies
 import socketserver
 import socket
 import json
 import os
+import re
+import hmac
+import hashlib
+import base64
+import secrets
 import urllib.parse
 from datetime import datetime
 import threading
 import queue
 import time
+
+MAX_CONTENT_LENGTH = 1 * 1024 * 1024  # 1 MB strict payload cap
+DEFAULT_ADMIN_PASSWORD = "RestroAdmin@2026"
+ADMIN_PASSWORD = os.environ.get("RESTRODECK_ADMIN_PASSWORD") or DEFAULT_ADMIN_PASSWORD
+if ADMIN_PASSWORD == DEFAULT_ADMIN_PASSWORD:
+    print("⚠️  [Security] Using default SuperAdmin password. Set RESTRODECK_ADMIN_PASSWORD env var before production launch!")
+
+def _load_or_create_session_secret():
+    env_secret = os.environ.get("RESTRODECK_SESSION_SECRET")
+    if env_secret and len(env_secret) >= 16:
+        return env_secret
+    secret_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".session_secret")
+    if os.path.exists(secret_file):
+        try:
+            with open(secret_file, "r", encoding="utf-8") as sf:
+                val = sf.read().strip()
+                if len(val) >= 32:
+                    return val
+        except Exception:
+            pass
+    new_secret = secrets.token_hex(32)
+    try:
+        with open(secret_file, "w", encoding="utf-8") as sf:
+            sf.write(new_secret)
+        os.chmod(secret_file, 0o600)
+    except Exception:
+        pass
+    return new_secret
+
+SESSION_SECRET = _load_or_create_session_secret()
+ALLOWED_ORIGINS_ENV = [
+    o.strip().lower() for o in os.environ.get("RESTRODECK_ALLOWED_ORIGINS", "").split(",") if o.strip()
+]
 
 def get_free_port(preferred_port=3000):
     for port in [preferred_port, 3001, 8080, 8000]:
@@ -302,6 +341,150 @@ def get_tenant_lock(tenant_id="default"):
         TENANT_LOCKS[clean_id] = threading.RLock()
     return TENANT_LOCKS[clean_id]
 
+
+def _b64url_encode(raw_bytes):
+    return base64.urlsafe_b64encode(raw_bytes).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(raw_str):
+    padding = "=" * ((4 - len(raw_str) % 4) % 4)
+    return base64.urlsafe_b64decode(raw_str + padding)
+
+
+def sign_token(payload_dict, ttl_seconds=43200):
+    """Creates an HMAC-SHA256 signed token with expiration."""
+    payload = dict(payload_dict)
+    payload["exp"] = int(time.time()) + int(ttl_seconds)
+    payload_bytes = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    payload_b64 = _b64url_encode(payload_bytes)
+    sig = hmac.new(SESSION_SECRET.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    return f"{payload_b64}.{_b64url_encode(sig)}"
+
+
+def verify_token(token):
+    """Verifies signature and expiration of an HMAC-SHA256 token."""
+    if not token or not isinstance(token, str) or "." not in token:
+        return None
+    try:
+        payload_b64, sig_b64 = token.split(".", 1)
+        expected_sig = _b64url_encode(
+            hmac.new(SESSION_SECRET.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+        )
+        if not hmac.compare_digest(sig_b64, expected_sig):
+            return None
+        payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        if not isinstance(payload, dict) or int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def hash_pin(pin_str):
+    """Hashes a staff/manager PIN using a random salt + SHA-256."""
+    salt = secrets.token_hex(8)
+    digest = hashlib.sha256(f"{salt}:{pin_str}".encode("utf-8")).hexdigest()
+    return f"sha256${salt}${digest}"
+
+
+def verify_pin(stored_val, candidate_pin, default_fallback=None):
+    """Constant-time PIN verification supporting salted hashes and legacy fallback."""
+    if not candidate_pin or not isinstance(candidate_pin, str):
+        return False
+    candidate = candidate_pin.strip()
+    if not candidate:
+        return False
+    target = stored_val if stored_val else default_fallback
+    if not target:
+        return False
+    if isinstance(target, str) and target.startswith("sha256$"):
+        parts = target.split("$", 2)
+        if len(parts) != 3:
+            return False
+        _, salt, expected_hex = parts
+        actual_hex = hashlib.sha256(f"{salt}:{candidate}".encode("utf-8")).hexdigest()
+        return hmac.compare_digest(actual_hex, expected_hex)
+    return hmac.compare_digest(str(target), candidate)
+
+
+def is_demo_tenant(tenant_id, db_obj):
+    """Only explicit sandbox/default tenant can enter passwordless interactive demo."""
+    if tenant_id != "default":
+        return False
+    return db_obj.get("is_demo", True) is True
+
+
+def sanitize_restaurant_info(rest_dict):
+    """Returns a copy of restaurant metadata stripped of any sensitive internal fields."""
+    if not isinstance(rest_dict, dict):
+        return {}
+    return {
+        k: v for k, v in rest_dict.items()
+        if k not in ("staff_pin", "staff_pin_hash", "manager_pin", "manager_pin_hash")
+    }
+
+
+def resolve_authoritative_items(raw_items, menu_list):
+    """Validates ordered items against the server's authoritative menu and recomputes prices."""
+    if not isinstance(raw_items, list) or len(raw_items) == 0:
+        return None, "Order must contain at least one item."
+
+    menu_by_id = {}
+    menu_by_name = {}
+    for dish in (menu_list or []):
+        if dish.get("id"):
+            menu_by_id[str(dish["id"]).strip().lower()] = dish
+        if dish.get("name"):
+            menu_by_name[str(dish["name"]).strip().lower()] = dish
+
+    validated_items = []
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            return None, "Invalid item format."
+        raw_id = str(raw.get("id", "")).strip().lower()
+        raw_name = str(raw.get("name", "")).strip()
+        raw_name_lower = raw_name.lower()
+
+        try:
+            qty = int(raw.get("qty", 1))
+        except (TypeError, ValueError):
+            return None, "Invalid item quantity."
+        if qty < 1 or qty > 1000:
+            return None, "Item quantity must be between 1 and 1000."
+
+        dish = menu_by_id.get(raw_id) or menu_by_name.get(raw_name_lower)
+        variant_name = str(raw.get("variant", "")).strip().lower()
+        if not dish and "(" in raw_name_lower and raw_name_lower.endswith(")"):
+            base_part = raw_name_lower.rsplit("(", 1)[0].strip()
+            if base_part in menu_by_name:
+                dish = menu_by_name[base_part]
+                if not variant_name:
+                    variant_name = raw_name_lower.rsplit("(", 1)[1][:-1].strip()
+
+        if not dish:
+            return None, f"Unknown menu item: '{raw_name or raw_id}'"
+
+        unit_price = float(dish.get("price", 0))
+        if variant_name and isinstance(dish.get("variants"), list):
+            for v in dish["variants"]:
+                if str(v.get("name", "")).strip().lower() == variant_name:
+                    unit_price = float(v.get("price", unit_price))
+                    break
+
+        if unit_price <= 0:
+            return None, f"Invalid authoritative price for item '{dish.get('name')}'."
+
+        validated_items.append({
+            "id": dish.get("id", raw_id),
+            "name": raw_name or dish.get("name", "Dish"),
+            "qty": qty,
+            "price": unit_price,
+            "notes": str(raw.get("notes", ""))[:200],
+            "is_veg": bool(dish.get("is_veg", True))
+        })
+
+    return validated_items, None
+
 SAVE_QUEUE = queue.Queue(maxsize=10000)
 _persistence_thread = None
 _persistence_running = True
@@ -438,20 +621,152 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
     })
 
     def __init__(self, *args, **kwargs):
+        self._pending_cookies = []
         super().__init__(*args, directory=PUBLIC_DIR, **kwargs)
+
+    def setup(self):
+        super().setup()
+        try:
+            if getattr(self, "connection", None):
+                self.connection.settimeout(15.0)
+        except Exception:
+            pass
+
+    def _get_headers(self):
+        return getattr(self, "headers", None) or {}
+
+    def _get_allowed_origin(self):
+        headers = self._get_headers()
+        origin = headers.get("Origin", "").strip()
+        if not origin:
+            return None
+        low = origin.lower()
+        try:
+            parsed = urllib.parse.urlparse(low)
+            host = parsed.hostname or ""
+        except Exception:
+            return None
+        if host in ("localhost", "127.0.0.1") or host == "restrodeck.onrender.com" or host == "restrodeck.com" or host.endswith(".restrodeck.com"):
+            return origin
+        if low in ALLOWED_ORIGINS_ENV:
+            return origin
+        return None
+
+    def _is_https(self):
+        headers = self._get_headers()
+        return str(headers.get("X-Forwarded-Proto", "")).lower() == "https"
+
+    def _get_cookie(self, name):
+        headers = self._get_headers()
+        raw_cookie = headers.get("Cookie", "")
+        if not raw_cookie:
+            return None
+        c = http.cookies.SimpleCookie()
+        try:
+            c.load(raw_cookie)
+        except Exception:
+            return None
+        morsel = c.get(name)
+        return morsel.value if morsel else None
+
+    def _queue_cookie(self, name, value, max_age=43200):
+        if not hasattr(self, "_pending_cookies"):
+            self._pending_cookies = []
+        secure_flag = "; Secure" if self._is_https() else ""
+        self._pending_cookies.append(
+            f"{name}={value}; Path=/; Max-Age={int(max_age)}; HttpOnly; SameSite=Lax{secure_flag}"
+        )
+
+    def _get_bearer_token(self):
+        headers = self._get_headers()
+        auth = headers.get("Authorization", "")
+        if isinstance(auth, str) and auth.startswith("Bearer "):
+            return auth[7:].strip()
+        return None
+
+    def is_superadmin_authorized(self):
+        headers = self._get_headers()
+        admin_key = headers.get("X-Admin-Key", "")
+        if admin_key and hmac.compare_digest(str(admin_key), ADMIN_PASSWORD):
+            return True
+        for candidate in (self._get_bearer_token(), self._get_cookie("restrodeck_admin_session")):
+            payload = verify_token(candidate)
+            if payload and payload.get("role") == "superadmin":
+                return True
+        return False
+
+    def get_tenant_session(self, tenant_id):
+        if self.is_superadmin_authorized():
+            return {"role": "superadmin", "tenant_id": tenant_id}
+        for candidate in (self._get_bearer_token(), self._get_cookie("restrodeck_pos_session")):
+            payload = verify_token(candidate)
+            if payload and payload.get("tenant_id") == tenant_id and payload.get("role") in ("staff", "manager", "superadmin"):
+                return payload
+        return None
+
+    def require_superadmin(self):
+        if self.is_superadmin_authorized():
+            return True
+        self.send_json_response({
+            "success": False,
+            "error": "ADMIN_AUTH_REQUIRED",
+            "message": "SuperAdmin authentication required."
+        }, status=401)
+        return False
+
+    def require_tenant_auth(self, require_manager=False):
+        tid = getattr(_thread_context, "tenant_id", "default")
+        sess = self.get_tenant_session(tid)
+        if not sess:
+            self.send_json_response({
+                "success": False,
+                "error": "AUTH_REQUIRED",
+                "tenant_id": tid,
+                "demo_available": is_demo_tenant(tid, DB),
+                "message": "POS authentication required for this outlet."
+            }, status=401)
+            return None
+        if require_manager and sess.get("role") not in ("manager", "superadmin"):
+            self.send_json_response({
+                "success": False,
+                "error": "MANAGER_PIN_REQUIRED",
+                "tenant_id": tid,
+                "message": "Manager PIN authorization required for this action."
+            }, status=403)
+            return None
+        return sess
+
+    def require_plan_feature(self, feature_name):
+        plan = str(DB.get("restaurant", {}).get("plan", "pro")).lower().strip()
+        if plan == "starter":
+            self.send_json_response({
+                "success": False,
+                "error": "PLAN_UPGRADE_REQUIRED",
+                "message": f"'{feature_name}' requires Pro Enterprise or Franchise plan."
+            }, status=403)
+            return False
+        return True
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
         self.send_header("Pragma", "no-cache")
         self.send_header("Expires", "0")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
         super().end_headers()
 
     def do_OPTIONS(self):
-        """Handle CORS preflight requests from mobile tablets and remote terminals"""
+        """Handle CORS preflight requests from trusted origins only"""
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        allowed_origin = self._get_allowed_origin()
+        if allowed_origin:
+            self.send_header("Access-Control-Allow-Origin", allowed_origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Tenant-ID")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Tenant-ID, X-Admin-Key")
         self.send_header("Access-Control-Max-Age", "86400")
         self.end_headers()
 
@@ -525,12 +840,27 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
         query_params = urllib.parse.parse_qs(url.query)
         self.setup_tenant_context(query_params)
         if url.path.startswith("/api/"):
-            content_length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else "{}"
+            raw_len = self._get_headers().get("Content-Length", "0")
+            try:
+                content_length = int(raw_len)
+            except (TypeError, ValueError):
+                self.send_json_response({"success": False, "error": "INVALID_CONTENT_LENGTH"}, status=400)
+                return
+            if content_length < 0:
+                self.send_json_response({"success": False, "error": "INVALID_CONTENT_LENGTH"}, status=400)
+                return
+            if content_length > MAX_CONTENT_LENGTH:
+                self.send_json_response({"success": False, "error": "PAYLOAD_TOO_LARGE", "message": "Request body exceeds 1 MB limit."}, status=413)
+                return
+
+            body = self.rfile.read(content_length).decode("utf-8", errors="replace") if content_length > 0 else "{}"
             try:
                 data = json.loads(body)
+                if not isinstance(data, dict):
+                    data = {}
             except Exception:
-                data = {}
+                self.send_json_response({"success": False, "error": "INVALID_JSON"}, status=400)
+                return
             self.handle_api_post(url.path, data)
         else:
             self.send_error(404, "Endpoint not found")
@@ -542,6 +872,26 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
                 query_params = urllib.parse.parse_qs(qs)
         if query_params is None:
             query_params = {}
+
+        # Auth & Session check endpoints (always allowed before deactivation/tenant checks)
+        if path == "/api/admin/session":
+            self.send_json_response({
+                "success": True,
+                "authenticated": self.is_superadmin_authorized()
+            })
+            return
+
+        if path == "/api/auth/session":
+            tid = getattr(_thread_context, "tenant_id", "default")
+            sess = self.get_tenant_session(tid)
+            self.send_json_response({
+                "success": True,
+                "authenticated": bool(sess),
+                "role": sess.get("role") if sess else None,
+                "tenant_id": tid,
+                "demo_available": is_demo_tenant(tid, DB)
+            })
+            return
 
         # 1. Enforce deactivation check on all tenant routes except /api/tenants/*, /api/health, and /api/status
         if not path.startswith("/api/tenants/") and path not in ("/api/health", "/api/status"):
@@ -569,28 +919,22 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "plan": rest_info.get("plan", "pro"),
                 "franchise_group": rest_info.get("franchise_group", "spicesymphony" if clean_id == "default" else ""),
                 "brand_name": rest_info.get("brand_name", "Spice Symphony" if clean_id == "default" else ""),
-                "phone": rest_info.get("phone", "+91 93138 38165")
+                "demo_available": is_demo_tenant(clean_id, DB)
             })
             return
 
         if path == "/api/health":
-            with DB_LOCK:
-                orders_count = len(DB.get("orders", []))
-                active_orders = len([o for o in DB.get("orders", []) if o.get("status") not in ("COMPLETED", "CANCELLED")])
-                state_ver = DB.get("state_version", 1)
             self.send_json_response({
                 "status": "HEALTHY",
                 "uptime": "online",
                 "engine": "enterprise-threaded-queue",
-                "orders_count": orders_count,
-                "active_orders": active_orders,
-                "state_version": state_ver,
-                "queue_pending": SAVE_QUEUE.qsize(),
                 "timestamp": int(datetime.now().timestamp() * 1000)
             })
         elif path == "/api/tenants/list":
+            if not self.require_superadmin():
+                return
             outlets = []
-            def_rest = _DEFAULT_DB.get("restaurant", {})
+            def_rest = sanitize_restaurant_info(_DEFAULT_DB.get("restaurant", {}))
             def_rev = _DEFAULT_DB.get("daily_analytics", {}).get("total_revenue", 0)
             def_orders = len(_DEFAULT_DB.get("orders", []))
             def_active = _DEFAULT_DB.get("is_active", True) is not False and def_rest.get("is_active", True) is not False
@@ -613,14 +957,15 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "status": "active" if def_active else "deactivated",
                 "deactivated_at": _DEFAULT_DB.get("deactivated_at"),
                 "deactivation_reason": _DEFAULT_DB.get("deactivation_reason", ""),
-                "is_default": True
+                "is_default": True,
+                "is_demo": is_demo_tenant("default", _DEFAULT_DB)
             })
             if os.path.exists(TENANTS_DIR):
                 for fname in sorted(os.listdir(TENANTS_DIR)):
                     if fname.endswith(".json"):
                         tid = fname[:-5]
                         t_obj = get_tenant_db(tid)
-                        r = t_obj.get("restaurant", {})
+                        r = sanitize_restaurant_info(t_obj.get("restaurant", {}))
                         a = t_obj.get("daily_analytics", {})
                         t_active = t_obj.get("is_active", True) is not False and r.get("is_active", True) is not False
                         outlets.append({
@@ -642,10 +987,37 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
                             "status": "active" if t_active else "deactivated",
                             "deactivated_at": t_obj.get("deactivated_at"),
                             "deactivation_reason": t_obj.get("deactivation_reason", ""),
-                            "is_default": False
+                            "is_default": False,
+                            "is_demo": False
                         })
             self.send_json_response({"success": True, "tenants": outlets, "total_tenants": len(outlets)})
+        elif path == "/api/branches":
+            if not self.require_tenant_auth():
+                return
+            active_tid = getattr(_thread_context, "tenant_id", "default")
+            active_group = str(DB.get("restaurant", {}).get("franchise_group", "")).strip().lower()
+            branches = []
+            def collect_if_same_group(tid, t_obj):
+                r = t_obj.get("restaurant", {})
+                g = str(r.get("franchise_group", "spicesymphony" if tid == "default" else "")).strip().lower()
+                if (active_group and g == active_group) or tid == active_tid:
+                    branches.append({
+                        "tenant_id": tid,
+                        "name": r.get("name", tid),
+                        "brand_name": r.get("brand_name", ""),
+                        "franchise_group": g,
+                        "revenue": t_obj.get("daily_analytics", {}).get("total_revenue", 0)
+                    })
+            collect_if_same_group("default", _DEFAULT_DB)
+            if os.path.exists(TENANTS_DIR):
+                for fname in sorted(os.listdir(TENANTS_DIR)):
+                    if fname.endswith(".json"):
+                        tid = fname[:-5]
+                        collect_if_same_group(tid, get_tenant_db(tid))
+            self.send_json_response({"success": True, "branches": branches})
         elif path == "/api/sync":
+            if not self.require_tenant_auth():
+                return
             with DB_LOCK:
                 client_version = int(query_params.get("since", [0])[0]) if query_params.get("since") else 0
                 current_version = DB.get("state_version", 1)
@@ -672,47 +1044,134 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
                         "server_time": int(datetime.now().timestamp() * 1000)
                     })
         elif path == "/api/init":
+            sess = self.require_tenant_auth()
+            if not sess:
+                return
             with DB_LOCK:
                 self.send_json_response({
-                    "restaurant": DB["restaurant"],
+                    "restaurant": sanitize_restaurant_info(DB["restaurant"]),
                     "categories": DB.get("categories", ["Starters", "Main Course", "Breads", "Biryani", "Beverages", "Desserts"]),
                     "tables": DB["tables"],
                     "menu": DB["menu"],
-                    "orders": DB["orders"],
+                    "orders": DB["orders"][:200],
                     "analytics": DB["daily_analytics"],
                     "inventory": DB.get("inventory", []),
                     "purchase_orders": DB.get("purchase_orders", []),
                     "aggregators": DB.get("aggregators", {}),
-                    "version": DB.get("state_version", 1)
+                    "version": DB.get("state_version", 1),
+                    "role": sess.get("role", "staff"),
+                    "demo_available": is_demo_tenant(getattr(_thread_context, "tenant_id", "default"), DB)
                 })
         elif path == "/api/categories":
+            if not self.require_tenant_auth():
+                return
             with DB_LOCK:
                 self.send_json_response(DB.get("categories", []))
         elif path == "/api/menu":
+            if not self.require_tenant_auth():
+                return
             with DB_LOCK:
                 self.send_json_response(DB["menu"])
         elif path == "/api/tables":
+            if not self.require_tenant_auth():
+                return
             with DB_LOCK:
                 self.send_json_response(DB["tables"])
         elif path == "/api/orders":
+            if not self.require_tenant_auth():
+                return
             with DB_LOCK:
-                self.send_json_response(DB["orders"])
+                self.send_json_response(DB["orders"][:200])
         elif path == "/api/analytics":
+            if not self.require_tenant_auth():
+                return
             with DB_LOCK:
                 self.send_json_response(DB["daily_analytics"])
         elif path == "/api/inventory":
+            if not self.require_tenant_auth():
+                return
             with DB_LOCK:
                 self.send_json_response(DB.get("inventory", []))
         elif path == "/api/purchase-orders":
+            if not self.require_tenant_auth():
+                return
             with DB_LOCK:
                 self.send_json_response(DB.get("purchase_orders", []))
         elif path == "/api/aggregators":
+            if not self.require_tenant_auth():
+                return
             with DB_LOCK:
                 self.send_json_response(DB.get("aggregators", {}))
         else:
             self.send_error(404, "API route not found")
 
     def handle_api_post(self, path, data):
+        # 0. Authentication endpoints (always reachable before tenant deactivation / auth gates)
+        if path == "/api/admin/login":
+            password = str(data.get("password", ""))
+            if password and hmac.compare_digest(password, ADMIN_PASSWORD):
+                token = sign_token({"role": "superadmin", "tenant_id": "*"}, ttl_seconds=43200)
+                self._queue_cookie("restrodeck_admin_session", token, max_age=43200)
+                self.send_json_response({"success": True, "authenticated": True, "message": "SuperAdmin session unlocked."})
+            else:
+                self.send_json_response({"success": False, "error": "INVALID_CREDENTIALS", "message": "Incorrect SuperAdmin password."}, status=401)
+            return
+
+        if path == "/api/admin/logout":
+            self._queue_cookie("restrodeck_admin_session", "", max_age=0)
+            self.send_json_response({"success": True, "authenticated": False})
+            return
+
+        if path == "/api/auth/demo-session":
+            tid = getattr(_thread_context, "tenant_id", "default")
+            if not is_demo_tenant(tid, DB):
+                self.send_json_response({
+                    "success": False,
+                    "error": "DEMO_NOT_AVAILABLE",
+                    "message": "Interactive demo login is disabled for live restaurant outlets. Please enter your Staff PIN."
+                }, status=403)
+                return
+            token = sign_token({"role": "staff", "tenant_id": tid}, ttl_seconds=21600)
+            self._queue_cookie("restrodeck_pos_session", token, max_age=21600)
+            self.send_json_response({"success": True, "authenticated": True, "role": "staff", "tenant_id": tid})
+            return
+
+        if path == "/api/auth/login":
+            tid = getattr(_thread_context, "tenant_id", "default")
+            pin = str(data.get("pin", "")).strip()
+            with DB_LOCK:
+                mgr_hash = DB.get("manager_pin_hash")
+                staff_hash = DB.get("staff_pin_hash")
+            if verify_pin(mgr_hash, pin, default_fallback="9999"):
+                role = "manager"
+            elif verify_pin(staff_hash, pin, default_fallback="1234"):
+                role = "staff"
+            else:
+                self.send_json_response({"success": False, "error": "INVALID_PIN", "message": "Invalid Staff or Manager PIN."}, status=401)
+                return
+            token = sign_token({"role": role, "tenant_id": tid}, ttl_seconds=43200)
+            self._queue_cookie("restrodeck_pos_session", token, max_age=43200)
+            self.send_json_response({"success": True, "authenticated": True, "role": role, "tenant_id": tid})
+            return
+
+        if path == "/api/auth/elevate":
+            tid = getattr(_thread_context, "tenant_id", "default")
+            pin = str(data.get("pin", "")).strip()
+            with DB_LOCK:
+                mgr_hash = DB.get("manager_pin_hash")
+            if not verify_pin(mgr_hash, pin, default_fallback="9999"):
+                self.send_json_response({"success": False, "error": "INVALID_MANAGER_PIN", "message": "Incorrect Manager PIN."}, status=403)
+                return
+            token = sign_token({"role": "manager", "tenant_id": tid}, ttl_seconds=14400)
+            self._queue_cookie("restrodeck_pos_session", token, max_age=14400)
+            self.send_json_response({"success": True, "role": "manager", "tenant_id": tid, "message": "Manager access unlocked."})
+            return
+
+        if path == "/api/auth/logout":
+            self._queue_cookie("restrodeck_pos_session", "", max_age=0)
+            self.send_json_response({"success": True, "authenticated": False})
+            return
+
         # Enforce deactivation check on all POS/tenant write actions except SuperAdmin /api/tenants/*
         if not path.startswith("/api/tenants/"):
             t_active = DB.get("is_active", True) is not False and DB.get("restaurant", {}).get("is_active", True) is not False
@@ -727,13 +1186,23 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
                 }, status=403)
                 return
 
+        # Protect all /api/tenants/* SuperAdmin mutations
+        if path.startswith("/api/tenants/"):
+            if not self.require_superadmin():
+                return
+
         if path == "/api/tenants/register":
             name = str(data.get("name", "New Restaurant")).strip()
             raw_id = str(data.get("tenant_id", "")).strip() or name.lower().replace(" ", "").replace("-", "")[:20]
             clean_id = "".join(c for c in raw_id.lower() if c.isalnum() or c in "-_") or f"outlet{int(time.time())}"
+            if clean_id == "default":
+                self.send_json_response({"success": False, "message": "Cannot overwrite default demo tenant ID."}, 400)
+                return
             phone = str(data.get("phone", "")).strip()
             upi = str(data.get("upi_vpa", "")).strip()
             address = str(data.get("address", "")).strip()
+            staff_pin = str(data.get("staff_pin", "")).strip() or "1234"
+            manager_pin = str(data.get("manager_pin", "")).strip() or "9999"
 
             import copy
             new_store = copy.deepcopy(_DEFAULT_DB)
@@ -752,6 +1221,9 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
                 new_store["restaurant"]["brand_name"] = ""
 
             new_store["is_active"] = True
+            new_store["is_demo"] = False
+            new_store["staff_pin_hash"] = hash_pin(staff_pin)
+            new_store["manager_pin_hash"] = hash_pin(manager_pin)
             new_store["restaurant"]["is_active"] = True
             if phone: new_store["restaurant"]["phone"] = phone
             if upi: new_store["restaurant"]["upi_vpa"] = upi
@@ -843,6 +1315,8 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
             plan = str(data.get("plan", "")).strip().lower()
             franchise_group = str(data.get("franchise_group", "")).strip().lower()
             brand_name = str(data.get("brand_name", "")).strip()
+            new_staff_pin = str(data.get("staff_pin", "")).strip()
+            new_manager_pin = str(data.get("manager_pin", "")).strip()
 
             if not name:
                 self.send_json_response({"success": False, "message": "Restaurant name cannot be empty."}, 400)
@@ -864,13 +1338,17 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
                     r["brand_name"] = brand_name or (franchise_group.title() if franchise_group else "")
                     if franchise_group:
                         r["plan"] = "franchise"
+                    if new_staff_pin:
+                        _DEFAULT_DB["staff_pin_hash"] = hash_pin(new_staff_pin)
+                    if new_manager_pin:
+                        _DEFAULT_DB["manager_pin_hash"] = hash_pin(new_manager_pin)
                     _DEFAULT_DB["state_version"] = _DEFAULT_DB.get("state_version", 1) + 1
                     tmp_f = f"{DATA_FILE}.tmp.{os.getpid()}"
                     with open(tmp_f, "w", encoding="utf-8") as tf:
                         json.dump(_DEFAULT_DB, tf, indent=2, ensure_ascii=False)
                     os.replace(tmp_f, DATA_FILE)
                 actual_id = "default"
-                updated_rest = _DEFAULT_DB["restaurant"]
+                updated_rest = sanitize_restaurant_info(_DEFAULT_DB["restaurant"])
             else:
                 target_path = os.path.join(TENANTS_DIR, f"{tenant_id}.json")
                 if not os.path.exists(target_path) and tenant_id not in TENANT_DBS:
@@ -893,13 +1371,17 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
                     r["brand_name"] = brand_name or (franchise_group.title() if franchise_group else "")
                     if franchise_group:
                         r["plan"] = "franchise"
+                    if new_staff_pin:
+                        t_db["staff_pin_hash"] = hash_pin(new_staff_pin)
+                    if new_manager_pin:
+                        t_db["manager_pin_hash"] = hash_pin(new_manager_pin)
                     t_db["state_version"] = t_db.get("state_version", 1) + 1
                     tmp_f = f"{target_path}.tmp.{os.getpid()}"
                     with open(tmp_f, "w", encoding="utf-8") as tf:
                         json.dump(t_db, tf, indent=2, ensure_ascii=False)
                     os.replace(tmp_f, target_path)
                 actual_id = tenant_id
-                updated_rest = t_db["restaurant"]
+                updated_rest = sanitize_restaurant_info(t_db["restaurant"])
 
             self.send_json_response({
                 "success": True,
@@ -1010,81 +1492,136 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
             })
             return
 
-        with DB_LOCK:
-            DB["state_version"] = DB.get("state_version", 1) + 1
-        if path == "/api/orders/create":
-            order_id = get_next_order_id("ORD")
-            new_order = {
-                "order_id": order_id,
-                "order_type": data.get("order_type", "DINE_IN"),
-                "token": data.get("token", None),
-                "server_name": data.get("server_name", "Captain Rahul"),
-                "table_id": data.get("table_id", "TA1"),
-                "table_name": data.get("table_name", "Takeaway"),
-                "customer_name": data.get("customer_name", "Walk-in Guest"),
-                "customer_phone": data.get("customer_phone", ""),
-                "status": data.get("status", "PREPARING"),
-                "kds_status": data.get("kds_status", "PREPARING"),
-                "kds_done": False,
-                "payment_status": data.get("payment_status", "PENDING"),
-                "created_at": datetime.now().strftime("%H:%M"),
-                "created_timestamp": int(datetime.now().timestamp() * 1000),
-                "items": data.get("items", []),
-                "subtotal": data.get("subtotal", 0),
-                "tax": data.get("tax", 0),
-                "packaging": data.get("packaging", 0),
-                "total": data.get("total", 0),
-                "notes": data.get("notes", "")
-            }
-            DB["orders"].insert(0, new_order)
-            
-            # Update table status
-            for table in DB["tables"]:
-                if table["id"] == new_order["table_id"]:
-                    table["status"] = "occupied"
-                    table["current_order_id"] = order_id
-                    table["seated_at"] = new_order["created_at"]
-                    table["subtotal"] = new_order["subtotal"]
-                    break
+        # Require authenticated tenant POS session for all operational routes
+        if not self.require_tenant_auth():
+            return
 
-            # Update daily analytics
-            DB["daily_analytics"]["total_orders"] += 1
-            DB["daily_analytics"]["total_revenue"] += new_order["total"]
-            
+        # Manager-only destructive / configuration routes
+        MANAGER_ONLY_ROUTES = (
+            "/api/orders/cancel",
+            "/api/orders/void",
+            "/api/orders/delete-item",
+            "/api/orders/update-item",
+            "/api/menu/add",
+            "/api/menu/delete",
+            "/api/categories/add",
+            "/api/tables/add",
+            "/api/inventory/update-stock",
+            "/api/purchase-orders/create",
+            "/api/aggregators/toggle",
+            "/api/aggregators/sync-menu",
+        )
+        if path in MANAGER_ONLY_ROUTES:
+            if not self.require_tenant_auth(require_manager=True):
+                return
+
+        # Server-side subscription plan enforcement
+        if path == "/api/kds/status":
+            if not self.require_plan_feature("Kitchen Display System (KDS)"):
+                return
+        elif path in ("/api/inventory/update-stock", "/api/purchase-orders/create"):
+            if not self.require_plan_feature("Inventory & B2B Procurement"):
+                return
+        elif path in ("/api/aggregators/toggle", "/api/aggregators/sync-menu"):
+            if not self.require_plan_feature("Aggregators Hub"):
+                return
+        elif path == "/api/ai/query":
+            if not self.require_plan_feature("AI Executive Copilot"):
+                return
+
+        if path == "/api/orders/create":
+            with DB_LOCK:
+                validated_items, err_msg = resolve_authoritative_items(data.get("items", []), DB.get("menu", []))
+                if err_msg:
+                    self.send_json_response({"success": False, "error": "INVALID_ORDER_ITEMS", "message": err_msg}, status=400)
+                    return
+
+                table_id = str(data.get("table_id", "TA1")).strip()[:32]
+                order_type = str(data.get("order_type", "DINE_IN")).strip().upper()
+                subtotal = round(sum(i["qty"] * i["price"] for i in validated_items), 2)
+                tax = round(subtotal * 0.05, 1)
+                is_wa = table_id.startswith("WA") or order_type == "WHATSAPP"
+                try:
+                    req_packaging = float(data.get("packaging", 0) or 0)
+                except (TypeError, ValueError):
+                    req_packaging = 0
+                packaging = 30 if is_wa else (15 if (order_type == "KIOSK" and req_packaging > 0) else 0)
+                total = round(subtotal + tax + packaging, 2)
+
+                order_id = get_next_order_id("ORD")
+                new_order = {
+                    "order_id": order_id,
+                    "order_type": order_type,
+                    "token": data.get("token", None),
+                    "server_name": str(data.get("server_name", "Captain Rahul"))[:64],
+                    "table_id": table_id,
+                    "table_name": str(data.get("table_name", "Takeaway"))[:64],
+                    "customer_name": str(data.get("customer_name", "Walk-in Guest"))[:80],
+                    "customer_phone": str(data.get("customer_phone", ""))[:24],
+                    "status": "PREPARING",
+                    "kds_status": "PREPARING",
+                    "kds_done": False,
+                    "payment_status": str(data.get("payment_status", "PENDING"))[:32],
+                    "created_at": datetime.now().strftime("%H:%M"),
+                    "created_timestamp": int(datetime.now().timestamp() * 1000),
+                    "items": validated_items,
+                    "subtotal": subtotal,
+                    "tax": tax,
+                    "packaging": packaging,
+                    "total": total,
+                    "notes": str(data.get("notes", ""))[:300]
+                }
+                DB["orders"].insert(0, new_order)
+
+                for table in DB["tables"]:
+                    if table["id"] == new_order["table_id"]:
+                        table["status"] = "occupied"
+                        table["current_order_id"] = order_id
+                        table["seated_at"] = new_order["created_at"]
+                        table["subtotal"] = new_order["subtotal"]
+                        break
+
+                DB["daily_analytics"]["total_orders"] += 1
+                DB["daily_analytics"]["total_revenue"] += new_order["total"]
+                DB["state_version"] = DB.get("state_version", 1) + 1
+
             save_db_to_disk()
             self.send_json_response({"success": True, "order": new_order, "message": "KOT sent to Kitchen Display!"})
 
         elif path == "/api/orders/settle":
             order_id = data.get("order_id")
-            payment_mode = data.get("payment_mode", "UPI_QR")
+            payment_mode = str(data.get("payment_mode", "UPI_QR")).strip().upper()
+            if payment_mode not in ("UPI_QR", "CASH", "CARD"):
+                payment_mode = "UPI_QR"
             table_id = data.get("table_id")
             settled_total = 0
-            
-            for o in DB["orders"]:
-                if o["order_id"] == order_id:
-                    o["status"] = "COMPLETED"
-                    o["kds_done"] = True
-                    o["payment_status"] = f"PAID_{payment_mode}"
-                    settled_total = o.get("total", 0)
-                    break
-            
-            for table in DB["tables"]:
-                if table["id"] == table_id:
-                    table["status"] = "vacant"
-                    table["kitchen_ready"] = False
-                    table["current_order_id"] = None
-                    table["seated_at"] = None
-                    table["subtotal"] = None
-                    break
-            
-            # Update payment mode breakdown and paper rolls saved
-            if payment_mode == "UPI_QR":
-                DB["daily_analytics"]["upi_qr_amount"] += settled_total
-            elif payment_mode == "CASH":
-                DB["daily_analytics"]["cash_amount"] += settled_total
-            elif payment_mode == "CARD":
-                DB["daily_analytics"]["card_amount"] += settled_total
-            DB["daily_analytics"]["paper_rolls_saved"] += 1
+
+            with DB_LOCK:
+                for o in DB["orders"]:
+                    if o["order_id"] == order_id:
+                        o["status"] = "COMPLETED"
+                        o["kds_done"] = True
+                        o["payment_status"] = f"PAID_{payment_mode}"
+                        settled_total = o.get("total", 0)
+                        break
+
+                for table in DB["tables"]:
+                    if table["id"] == table_id:
+                        table["status"] = "vacant"
+                        table["kitchen_ready"] = False
+                        table["current_order_id"] = None
+                        table["seated_at"] = None
+                        table["subtotal"] = None
+                        break
+
+                if payment_mode == "UPI_QR":
+                    DB["daily_analytics"]["upi_qr_amount"] += settled_total
+                elif payment_mode == "CASH":
+                    DB["daily_analytics"]["cash_amount"] += settled_total
+                elif payment_mode == "CARD":
+                    DB["daily_analytics"]["card_amount"] += settled_total
+                DB["daily_analytics"]["paper_rolls_saved"] += 1
+                DB["state_version"] = DB.get("state_version", 1) + 1
             save_db_to_disk()
             self.send_json_response({"success": True, "message": f"Bill settled via {payment_mode}! Table is now vacant."})
 
@@ -1092,44 +1629,49 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
             order_id = data.get("order_id")
             table_id = data.get("table_id")
             cancelled_order_id = order_id
-            for o in DB["orders"]:
-                if (order_id and o["order_id"] == order_id) or (table_id and o.get("table_id") == table_id and o.get("status") not in ("COMPLETED", "CANCELLED", "VOID")):
-                    o["status"] = "CANCELLED"
-                    o["kds_done"] = True
-                    cancelled_order_id = o.get("order_id", order_id)
-                    break
-            for table in DB["tables"]:
-                if table["id"] == table_id:
-                    table["status"] = "vacant"
-                    table["kitchen_ready"] = False
-                    table["current_order_id"] = None
-                    table["seated_at"] = None
-                    table["subtotal"] = None
-                    break
+            with DB_LOCK:
+                for o in DB["orders"]:
+                    if (order_id and o["order_id"] == order_id) or (table_id and o.get("table_id") == table_id and o.get("status") not in ("COMPLETED", "CANCELLED", "VOID")):
+                        o["status"] = "CANCELLED"
+                        o["kds_done"] = True
+                        cancelled_order_id = o.get("order_id", order_id)
+                        break
+                for table in DB["tables"]:
+                    if table["id"] == table_id:
+                        table["status"] = "vacant"
+                        table["kitchen_ready"] = False
+                        table["current_order_id"] = None
+                        table["seated_at"] = None
+                        table["subtotal"] = None
+                        break
+                DB["state_version"] = DB.get("state_version", 1) + 1
             save_db_to_disk()
             self.send_json_response({"success": True, "message": f"Order #{cancelled_order_id or 'Draft'} cancelled and table vacated."})
 
         elif path == "/api/kds/status":
             order_id = data.get("order_id")
             new_status = data.get("status", "COMPLETED")
-            matched_table_id = None
-            for o in DB["orders"]:
-                if o["order_id"] == order_id:
-                    o["kds_status"] = new_status
-                    if new_status == "COMPLETED":
-                        o["kds_done"] = True
-                    matched_table_id = o.get("table_id")
-                    break
-            if matched_table_id:
-                for table in DB["tables"]:
-                    if table["id"] == matched_table_id:
-                        table["kitchen_ready"] = (new_status == "COMPLETED")
+            with DB_LOCK:
+                matched_table_id = None
+                for o in DB["orders"]:
+                    if o["order_id"] == order_id:
+                        o["kds_status"] = new_status
+                        if new_status == "COMPLETED":
+                            o["kds_done"] = True
+                        matched_table_id = o.get("table_id")
                         break
+                if matched_table_id:
+                    for table in DB["tables"]:
+                        if table["id"] == matched_table_id:
+                            table["kitchen_ready"] = (new_status == "COMPLETED")
+                            break
+                DB["state_version"] = DB.get("state_version", 1) + 1
+            save_db_to_disk()
             self.send_json_response({"success": True, "order_id": order_id, "new_status": new_status, "kds_done": True})
 
         elif path == "/api/whatsapp/simulate-order":
-            text = data.get("text", "").lower()
-            customer_phone = data.get("phone", "9870011223")
+            text = str(data.get("text", "")).lower()
+            customer_phone = str(data.get("phone", "9870011223"))[:24]
             
             # Intelligent NLP entity matching for demo presets
             matched_items = []
@@ -1169,29 +1711,31 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
             packaging = 30
             total = subtotal + tax + packaging
 
-            order_id = get_next_order_id("WA")
-            new_wa_order = {
-                "order_id": order_id,
-                "table_id": "WA1",
-                "table_name": "WhatsApp Direct (Home Delivery)",
-                "customer_name": f"Customer ({customer_phone[-4:]})",
-                "customer_phone": customer_phone,
-                "status": "PREPARING",
-                "kds_status": "PREPARING",
-                "kds_done": False,
-                "payment_status": "PAID_UPI_AUTO",
-                "created_at": datetime.now().strftime("%H:%M"),
-                "items": matched_items,
-                "subtotal": subtotal,
-                "tax": tax,
-                "packaging": packaging,
-                "total": total
-            }
-            DB["orders"].insert(0, new_wa_order)
-            DB["daily_analytics"]["whatsapp_direct_orders"] += 1
-            DB["daily_analytics"]["total_revenue"] += total
-            DB["daily_analytics"]["upi_qr_amount"] += total
-            DB["daily_analytics"]["paper_rolls_saved"] += 1
+            with DB_LOCK:
+                order_id = get_next_order_id("WA")
+                new_wa_order = {
+                    "order_id": order_id,
+                    "table_id": "WA1",
+                    "table_name": "WhatsApp Direct (Home Delivery)",
+                    "customer_name": f"Customer ({customer_phone[-4:]})",
+                    "customer_phone": customer_phone,
+                    "status": "PREPARING",
+                    "kds_status": "PREPARING",
+                    "kds_done": False,
+                    "payment_status": "PAID_UPI_AUTO",
+                    "created_at": datetime.now().strftime("%H:%M"),
+                    "items": matched_items,
+                    "subtotal": subtotal,
+                    "tax": tax,
+                    "packaging": packaging,
+                    "total": total
+                }
+                DB["orders"].insert(0, new_wa_order)
+                DB["daily_analytics"]["whatsapp_direct_orders"] += 1
+                DB["daily_analytics"]["total_revenue"] += total
+                DB["daily_analytics"]["upi_qr_amount"] += total
+                DB["daily_analytics"]["paper_rolls_saved"] += 1
+                DB["state_version"] = DB.get("state_version", 1) + 1
             save_db_to_disk()
 
             items_text = ", ".join([f"{item['qty']}x {item['name']}" for item in matched_items])
@@ -1219,32 +1763,38 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
             })
 
         elif path == "/api/tables/add":
-            new_id = f"T{len(DB['tables']) + 1}"
-            new_table = {
-                "id": new_id,
-                "name": data.get("name", f"Table {len(DB['tables']) + 1}"),
-                "section": data.get("section", "AC Dine-in"),
-                "seats": int(data.get("seats", 4)),
-                "status": "vacant",
-                "current_order_id": None,
-                "seated_at": None,
-                "subtotal": None
-            }
-            DB["tables"].append(new_table)
+            with DB_LOCK:
+                new_id = f"T{len(DB['tables']) + 1}"
+                new_table = {
+                    "id": new_id,
+                    "name": str(data.get("name", f"Table {len(DB['tables']) + 1}"))[:64],
+                    "section": str(data.get("section", "AC Dine-in"))[:64],
+                    "seats": max(1, min(50, int(data.get("seats", 4)))),
+                    "status": "vacant",
+                    "current_order_id": None,
+                    "seated_at": None,
+                    "subtotal": None
+                }
+                DB["tables"].append(new_table)
+                DB["state_version"] = DB.get("state_version", 1) + 1
+            save_db_to_disk()
             self.send_json_response({"success": True, "table": new_table, "message": f"Table '{new_table['name']}' added successfully!"})
 
         elif path == "/api/tables/status":
             table_id = data.get("table_id")
             new_status = data.get("status", "vacant")
-            for t in DB["tables"]:
-                if t["id"] == table_id:
-                    t["status"] = new_status
-                    if new_status == "vacant":
-                        t["kitchen_ready"] = False
-                        t["current_order_id"] = None
-                        t["subtotal"] = None
-                        t["seated_at"] = None
-                    break
+            with DB_LOCK:
+                for t in DB["tables"]:
+                    if t["id"] == table_id:
+                        t["status"] = new_status
+                        if new_status == "vacant":
+                            t["kitchen_ready"] = False
+                            t["current_order_id"] = None
+                            t["subtotal"] = None
+                            t["seated_at"] = None
+                        break
+                DB["state_version"] = DB.get("state_version", 1) + 1
+            save_db_to_disk()
             self.send_json_response({"success": True, "table_id": table_id, "status": new_status, "message": f"Table {table_id} status updated to {new_status}."})
 
         elif path == "/api/orders/delete-item":
@@ -1252,38 +1802,41 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
             item_index = data.get("item_index")
             deleted_item = None
             target_order = None
-            for o in DB["orders"]:
-                if o["order_id"] == order_id:
-                    target_order = o
-                    if isinstance(item_index, int) and 0 <= item_index < len(o.get("items", [])):
-                        deleted_item = o["items"].pop(item_index)
-                    break
+            with DB_LOCK:
+                for o in DB["orders"]:
+                    if o["order_id"] == order_id:
+                        target_order = o
+                        if isinstance(item_index, int) and 0 <= item_index < len(o.get("items", [])):
+                            deleted_item = o["items"].pop(item_index)
+                        break
 
+                if target_order:
+                    subtotal = sum(i.get("qty", 1) * i.get("price", 0) for i in target_order.get("items", []))
+                    tax = round(subtotal * 0.05, 1)
+                    is_delivery = str(target_order.get("table_id", "")).startswith("WA")
+                    packaging = 30 if is_delivery else 0
+                    target_order["subtotal"] = subtotal
+                    target_order["tax"] = tax
+                    target_order["total"] = subtotal + tax + packaging
+
+                    if len(target_order["items"]) == 0:
+                        target_order["status"] = "CANCELLED"
+                        target_order["kds_done"] = True
+                        for t in DB["tables"]:
+                            if t["id"] == target_order["table_id"]:
+                                t["status"] = "vacant"
+                                t["kitchen_ready"] = False
+                                t["current_order_id"] = None
+                                t["subtotal"] = None
+                                break
+                    else:
+                        for t in DB["tables"]:
+                            if t["id"] == target_order["table_id"]:
+                                t["subtotal"] = target_order["total"]
+                                break
+                    DB["state_version"] = DB.get("state_version", 1) + 1
             if target_order:
-                subtotal = sum(i.get("qty", 1) * i.get("price", 0) for i in target_order.get("items", []))
-                tax = round(subtotal * 0.05, 1)
-                is_delivery = str(target_order.get("table_id", "")).startswith("WA")
-                packaging = 30 if is_delivery else 0
-                target_order["subtotal"] = subtotal
-                target_order["tax"] = tax
-                target_order["total"] = subtotal + tax + packaging
-
-                if len(target_order["items"]) == 0:
-                    target_order["status"] = "CANCELLED"
-                    target_order["kds_done"] = True
-                    for t in DB["tables"]:
-                        if t["id"] == target_order["table_id"]:
-                            t["status"] = "vacant"
-                            t["kitchen_ready"] = False
-                            t["current_order_id"] = None
-                            t["subtotal"] = None
-                            break
-                else:
-                    for t in DB["tables"]:
-                        if t["id"] == target_order["table_id"]:
-                            t["subtotal"] = target_order["total"]
-                            break
-
+                save_db_to_disk()
                 self.send_json_response({"success": True, "order": target_order, "deleted_item": deleted_item})
             else:
                 self.send_json_response({"success": False, "error": "Order not found"})
@@ -1291,78 +1844,98 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
         elif path == "/api/orders/update-item":
             order_id = data.get("order_id")
             item_index = data.get("item_index")
-            delta = data.get("delta", 0)
+            delta = int(data.get("delta", 0))
             target_order = None
-            for o in DB["orders"]:
-                if o["order_id"] == order_id:
-                    target_order = o
-                    if isinstance(item_index, int) and 0 <= item_index < len(o.get("items", [])):
-                        item = o["items"][item_index]
-                        item["qty"] = max(0, item.get("qty", 1) + delta)
-                        if item["qty"] == 0:
-                            o["items"].pop(item_index)
-                    break
+            with DB_LOCK:
+                for o in DB["orders"]:
+                    if o["order_id"] == order_id:
+                        target_order = o
+                        if isinstance(item_index, int) and 0 <= item_index < len(o.get("items", [])):
+                            item = o["items"][item_index]
+                            item["qty"] = max(0, min(1000, item.get("qty", 1) + delta))
+                            if item["qty"] == 0:
+                                o["items"].pop(item_index)
+                        break
 
+                if target_order:
+                    subtotal = sum(i.get("qty", 1) * i.get("price", 0) for i in target_order.get("items", []))
+                    tax = round(subtotal * 0.05, 1)
+                    is_delivery = str(target_order.get("table_id", "")).startswith("WA")
+                    packaging = 30 if is_delivery else 0
+                    target_order["subtotal"] = subtotal
+                    target_order["tax"] = tax
+                    target_order["total"] = subtotal + tax + packaging
+
+                    if len(target_order["items"]) == 0:
+                        target_order["status"] = "CANCELLED"
+                        target_order["kds_done"] = True
+                        for t in DB["tables"]:
+                            if t["id"] == target_order["table_id"]:
+                                t["status"] = "vacant"
+                                t["kitchen_ready"] = False
+                                t["current_order_id"] = None
+                                t["subtotal"] = None
+                                break
+                    else:
+                        for t in DB["tables"]:
+                            if t["id"] == target_order["table_id"]:
+                                t["subtotal"] = target_order["total"]
+                                break
+                    DB["state_version"] = DB.get("state_version", 1) + 1
             if target_order:
-                subtotal = sum(i.get("qty", 1) * i.get("price", 0) for i in target_order.get("items", []))
-                tax = round(subtotal * 0.05, 1)
-                is_delivery = str(target_order.get("table_id", "")).startswith("WA")
-                packaging = 30 if is_delivery else 0
-                target_order["subtotal"] = subtotal
-                target_order["tax"] = tax
-                target_order["total"] = subtotal + tax + packaging
-
-                if len(target_order["items"]) == 0:
-                    target_order["status"] = "CANCELLED"
-                    target_order["kds_done"] = True
-                    for t in DB["tables"]:
-                        if t["id"] == target_order["table_id"]:
-                            t["status"] = "vacant"
-                            t["kitchen_ready"] = False
-                            t["current_order_id"] = None
-                            t["subtotal"] = None
-                            break
-                else:
-                    for t in DB["tables"]:
-                        if t["id"] == target_order["table_id"]:
-                            t["subtotal"] = target_order["total"]
-                            break
-
+                save_db_to_disk()
                 self.send_json_response({"success": True, "order": target_order})
             else:
                 self.send_json_response({"success": False, "error": "Order not found"})
 
         elif path == "/api/menu/add":
-            new_id = f"custom_{len(DB['menu']) + 1}"
-            new_item = {
-                "id": new_id,
-                "name": data.get("name", "New Special Dish"),
-                "category": data.get("category", "Main Course"),
-                "price": float(data.get("price", 250)),
-                "is_veg": bool(data.get("is_veg", True)),
-                "description": data.get("description", "Chef's signature specialty"),
-                "variants": []
-            }
-            DB["menu"].append(new_item)
+            try:
+                price_val = float(data.get("price", 250))
+            except (TypeError, ValueError):
+                price_val = 0
+            if price_val <= 0:
+                self.send_json_response({"success": False, "error": "Price must be positive."}, status=400)
+                return
+            with DB_LOCK:
+                new_id = f"custom_{len(DB['menu']) + 1}_{secrets.token_hex(2)}"
+                new_item = {
+                    "id": new_id,
+                    "name": str(data.get("name", "New Special Dish"))[:80],
+                    "category": str(data.get("category", "Main Course"))[:40],
+                    "price": price_val,
+                    "is_veg": bool(data.get("is_veg", True)),
+                    "description": str(data.get("description", "Chef's signature specialty"))[:200],
+                    "variants": []
+                }
+                DB["menu"].append(new_item)
+                DB["state_version"] = DB.get("state_version", 1) + 1
+            save_db_to_disk()
             self.send_json_response({"success": True, "item": new_item, "message": f"Dish '{new_item['name']}' added to menu!"})
 
         elif path == "/api/categories/add":
-            name = str(data.get("name", "")).strip()
+            name = str(data.get("name", "")).strip()[:40]
             if not name:
                 self.send_json_response({"success": False, "error": "Category name cannot be empty"})
             else:
-                if name not in DB.get("categories", []):
-                    DB.setdefault("categories", []).append(name)
-                self.send_json_response({"success": True, "name": name, "categories": DB["categories"], "message": f"Category '{name}' added successfully!"})
+                with DB_LOCK:
+                    if name not in DB.get("categories", []):
+                        DB.setdefault("categories", []).append(name)
+                    DB["state_version"] = DB.get("state_version", 1) + 1
+                    cats = list(DB["categories"])
+                save_db_to_disk()
+                self.send_json_response({"success": True, "name": name, "categories": cats, "message": f"Category '{name}' added successfully!"})
 
         elif path == "/api/menu/delete":
             item_id = data.get("id")
             deleted = False
-            for idx, item in enumerate(DB["menu"]):
-                if item["id"] == item_id:
-                    DB["menu"].pop(idx)
-                    deleted = True
-                    break
+            with DB_LOCK:
+                for idx, item in enumerate(DB["menu"]):
+                    if item["id"] == item_id:
+                        DB["menu"].pop(idx)
+                        deleted = True
+                        break
+                DB["state_version"] = DB.get("state_version", 1) + 1
+            save_db_to_disk()
             self.send_json_response({"success": deleted, "item_id": item_id})
 
         elif path == "/api/inventory/update-stock":
@@ -1370,37 +1943,52 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
             delta = float(data.get("delta", 0))
             new_status = data.get("status")
             matched = None
-            for item in DB.get("inventory", []):
-                if item["id"] == item_id:
-                    if delta:
-                        item["current_stock"] = max(0.0, round(float(item["current_stock"]) + delta, 1))
-                    if new_status:
-                        item["status"] = new_status
-                    if item["current_stock"] <= item["min_stock"]:
-                        item["status"] = "Low Stock"
-                    matched = item
-                    break
+            with DB_LOCK:
+                for item in DB.get("inventory", []):
+                    if item["id"] == item_id:
+                        if delta:
+                            item["current_stock"] = max(0.0, round(float(item["current_stock"]) + delta, 1))
+                        if new_status:
+                            item["status"] = new_status
+                        if item["current_stock"] <= item["min_stock"]:
+                            item["status"] = "Low Stock"
+                        matched = item
+                        break
+                DB["state_version"] = DB.get("state_version", 1) + 1
+            save_db_to_disk()
             self.send_json_response({"success": bool(matched), "item": matched})
 
         elif path == "/api/purchase-orders/create":
-            po_id = f"PO-{len(DB.get('purchase_orders', [])) + 884}"
-            new_po = {
-                "po_id": po_id,
-                "supplier": data.get("supplier", "Hyperpure by Zomato"),
-                "items": data.get("items", "Restock supplies"),
-                "amount": float(data.get("amount", 2500)),
-                "status": "ORDER_PLACED",
-                "eta": "Today Evening"
-            }
-            DB.setdefault("purchase_orders", []).insert(0, new_po)
+            with DB_LOCK:
+                po_id = f"PO-{len(DB.get('purchase_orders', [])) + 884}"
+                new_po = {
+                    "po_id": po_id,
+                    "supplier": str(data.get("supplier", "Hyperpure by Zomato"))[:80],
+                    "items": str(data.get("items", "Restock supplies"))[:200],
+                    "amount": max(0.0, float(data.get("amount", 2500))),
+                    "status": "ORDER_PLACED",
+                    "eta": "Today Evening"
+                }
+                DB.setdefault("purchase_orders", []).insert(0, new_po)
+                DB["state_version"] = DB.get("state_version", 1) + 1
+            save_db_to_disk()
             self.send_json_response({"success": True, "po": new_po, "message": f"PO #{po_id} dispatched to {new_po['supplier']}!"})
 
         elif path == "/api/aggregators/toggle":
             platform = data.get("platform", "swiggy")
-            if platform in DB.get("aggregators", {}):
-                cur = DB["aggregators"][platform]["status"]
-                DB["aggregators"][platform]["status"] = "OFFLINE" if cur == "ONLINE" else "ONLINE"
-                self.send_json_response({"success": True, "platform": platform, "status": DB["aggregators"][platform]["status"]})
+            with DB_LOCK:
+                if platform in DB.get("aggregators", {}):
+                    cur = DB["aggregators"][platform]["status"]
+                    DB["aggregators"][platform]["status"] = "OFFLINE" if cur == "ONLINE" else "ONLINE"
+                    new_stat = DB["aggregators"][platform]["status"]
+                    DB["state_version"] = DB.get("state_version", 1) + 1
+                    found = True
+                else:
+                    found = False
+                    new_stat = None
+            if found:
+                save_db_to_disk()
+                self.send_json_response({"success": True, "platform": platform, "status": new_stat})
             else:
                 self.send_json_response({"success": False, "error": "Platform not found"})
 
@@ -1479,9 +2067,16 @@ class POSRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        allowed_origin = self._get_allowed_origin()
+        if allowed_origin:
+            self.send_header("Access-Control-Allow-Origin", allowed_origin)
+            self.send_header("Access-Control-Allow-Credentials", "true")
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-Tenant-ID, X-Admin-Key")
+        for cookie_hdr in getattr(self, "_pending_cookies", []):
+            self.send_header("Set-Cookie", cookie_hdr)
+        self._pending_cookies = []
         self.send_header("Connection", "keep-alive")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.end_headers()
@@ -1496,7 +2091,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     """
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 128
+    request_queue_size = 512
 
 
 def run_server():

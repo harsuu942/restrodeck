@@ -22,11 +22,14 @@ class MockSocket:
         return self.output
 
 class MockPOSHandler(POSRequestHandler):
-    def __init__(self):
+    def __init__(self, headers=None):
         self.response_code = None
         self.response_headers = {}
         self.response_body = None
         self.wfile = io.BytesIO()
+        self.rfile = io.BytesIO(b"")
+        self._pending_cookies = []
+        self.headers = headers if headers is not None else {"X-Admin-Key": server.ADMIN_PASSWORD}
 
     def send_response(self, code, message=None):
         self.response_code = code
@@ -757,6 +760,130 @@ class TestWhatsLeadPOSBackend(unittest.TestCase):
                 "franchise_group": "spicesymphony",
                 "brand_name": "Spice Symphony"
             })
+
+    def test_34_superadmin_endpoints_require_authentication(self):
+        """Security: Unauthenticated requests to /api/tenants/* must return 401 ADMIN_AUTH_REQUIRED"""
+        unauth = MockPOSHandler(headers={})
+        unauth.handle_api_get("/api/tenants/list")
+        self.assertEqual(unauth.response_code, 401)
+        self.assertEqual(unauth.response_body["error"], "ADMIN_AUTH_REQUIRED")
+
+        unauth.handle_api_post("/api/tenants/register", {"name": "Rogue Outlet"})
+        self.assertEqual(unauth.response_code, 401)
+
+        unauth.handle_api_post("/api/tenants/update", {"tenant_id": "default", "upi_vpa": "attacker@upi"})
+        self.assertEqual(unauth.response_code, 401)
+
+        unauth.handle_api_post("/api/tenants/toggle-status", {"tenant_id": "default", "is_active": False})
+        self.assertEqual(unauth.response_code, 401)
+
+    def test_35_tenant_pos_requires_auth_and_blocks_demo_on_live_outlets(self):
+        """Security: Real outlets reject unauthenticated /api/init & /api/auth/demo-session; PIN login works"""
+        self.handler.handle_api_post("/api/tenants/register", {
+            "name": "Secure Cafe",
+            "tenant_id": "securecafe",
+            "staff_pin": "2468",
+            "manager_pin": "8642"
+        })
+        t_path = os.path.join(server.TENANTS_DIR, "securecafe.json")
+        try:
+            server._thread_context.tenant_id = "securecafe"
+            server._thread_context.db = server.get_tenant_db("securecafe")
+            server._thread_context.lock = server.get_tenant_lock("securecafe")
+
+            unauth = MockPOSHandler(headers={})
+            unauth.handle_api_get("/api/init")
+            self.assertEqual(unauth.response_code, 401)
+            self.assertEqual(unauth.response_body["error"], "AUTH_REQUIRED")
+            self.assertFalse(unauth.response_body["demo_available"])
+
+            # Demo session must be blocked on real outlets
+            unauth.handle_api_post("/api/auth/demo-session", {})
+            self.assertEqual(unauth.response_code, 403)
+            self.assertEqual(unauth.response_body["error"], "DEMO_NOT_AVAILABLE")
+
+            # Wrong PIN rejected
+            unauth.handle_api_post("/api/auth/login", {"pin": "0000"})
+            self.assertEqual(unauth.response_code, 401)
+
+            # Valid staff PIN issues signed token, allows /api/init, blocks manager-only /api/orders/void
+            unauth.handle_api_post("/api/auth/login", {"pin": "2468"})
+            self.assertEqual(unauth.response_code, 200)
+            self.assertEqual(unauth.response_body["role"], "staff")
+
+            staff_token = server.sign_token({"role": "staff", "tenant_id": "securecafe"})
+            staff_handler = MockPOSHandler(headers={"Authorization": f"Bearer {staff_token}"})
+            staff_handler.handle_api_get("/api/init")
+            self.assertEqual(staff_handler.response_code, 200)
+            # Staff PIN hashes must never be leaked in /api/init
+            self.assertNotIn("staff_pin_hash", staff_handler.response_body["restaurant"])
+
+            staff_handler.handle_api_post("/api/orders/void", {"order_id": "ORD-101"})
+            self.assertEqual(staff_handler.response_code, 403)
+            self.assertEqual(staff_handler.response_body["error"], "MANAGER_PIN_REQUIRED")
+        finally:
+            server._thread_context.tenant_id = "default"
+            server._thread_context.db = server._DEFAULT_DB
+            server._thread_context.lock = server._DEFAULT_LOCK
+            if os.path.exists(t_path):
+                os.remove(t_path)
+            if "securecafe" in server.TENANT_DBS:
+                del server.TENANT_DBS["securecafe"]
+
+    def test_36_server_side_pricing_and_unknown_item_validation(self):
+        """Security: /api/orders/create recalculates prices server-side and rejects tampered/unknown items"""
+        staff_token = server.sign_token({"role": "staff", "tenant_id": "default"})
+        staff = MockPOSHandler(headers={"Authorization": f"Bearer {staff_token}"})
+
+        # Attempt to pay Rs 1 for a Rs 280 dish
+        staff.handle_api_post("/api/orders/create", {
+            "table_id": "T3",
+            "items": [{"name": "Paneer Tikka Angara", "qty": 2, "price": 1}],
+            "subtotal": 2,
+            "tax": 0,
+            "total": 2
+        })
+        self.assertEqual(staff.response_code, 200)
+        order = staff.response_body["order"]
+        self.assertEqual(order["subtotal"], 560.0)
+        self.assertEqual(order["tax"], 28.0)
+        self.assertEqual(order["total"], 588.0)
+
+        # Reject unknown item
+        staff.handle_api_post("/api/orders/create", {
+            "table_id": "T3",
+            "items": [{"name": "Nonexistent Dish", "qty": 1, "price": 1}]
+        })
+        self.assertEqual(staff.response_code, 400)
+        self.assertEqual(staff.response_body["error"], "INVALID_ORDER_ITEMS")
+
+    def test_37_server_side_plan_gating_and_cors_headers(self):
+        """Security: Starter plan blocked on Pro routes; CORS denies untrusted origins; 1MB body limit enforced"""
+        orig_plan = DB["restaurant"].get("plan")
+        try:
+            DB["restaurant"]["plan"] = "starter"
+            mgr_token = server.sign_token({"role": "manager", "tenant_id": "default"})
+            mgr = MockPOSHandler(headers={"Authorization": f"Bearer {mgr_token}", "Origin": "https://evil.example.com"})
+            mgr.handle_api_post("/api/ai/query", {"query": "revenue"})
+            self.assertEqual(mgr.response_code, 403)
+            self.assertEqual(mgr.response_body["error"], "PLAN_UPGRADE_REQUIRED")
+            # Untrusted origin must not receive Access-Control-Allow-Origin
+            self.assertNotIn("Access-Control-Allow-Origin", mgr.response_headers)
+
+            # Trusted origin receives exact origin (not *)
+            trusted = MockPOSHandler(headers={"Authorization": f"Bearer {mgr_token}", "Origin": "https://restrodeck.onrender.com"})
+            trusted.handle_api_get("/api/init")
+            self.assertEqual(trusted.response_code, 200)
+            self.assertEqual(trusted.response_headers.get("Access-Control-Allow-Origin"), "https://restrodeck.onrender.com")
+
+            # Oversized POST payload rejected with 413
+            oversized = MockPOSHandler(headers={"Content-Length": str(server.MAX_CONTENT_LENGTH + 100)})
+            oversized.path = "/api/orders/create"
+            oversized.do_POST()
+            self.assertEqual(oversized.response_code, 413)
+            self.assertEqual(oversized.response_body["error"], "PAYLOAD_TOO_LARGE")
+        finally:
+            DB["restaurant"]["plan"] = orig_plan
 
 if __name__ == "__main__":
     unittest.main()

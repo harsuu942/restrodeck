@@ -331,6 +331,18 @@
                 <p class="text-[10px] text-slate-400 truncate">90+ Reports & P&L intelligence</p>
               </div>
             </button>
+
+            <div class="pt-1.5 mt-1.5 border-t border-slate-100">
+              <button onclick="lockPosTerminal(); closeRoleMenu();" type="button" class="w-full px-2.5 py-2 text-left flex items-center space-x-2.5 rounded-xl hover:bg-rose-50 text-rose-700 cursor-pointer transition-colors">
+                <div class="w-7 h-7 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center text-xs shrink-0">
+                  <i class="fa-solid fa-lock"></i>
+                </div>
+                <div class="flex-1 min-w-0">
+                  <span class="text-xs font-bold text-rose-700 block">Lock Terminal / Sign Out</span>
+                  <span class="text-[10px] text-rose-400 block truncate">Require PIN to reopen POS</span>
+                </div>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -2071,6 +2083,65 @@
     </div>
   </div>
 
+  <!-- ======================================================== -->
+  <!-- POS TERMINAL PIN LOCK SCREEN (REAL OUTLET SECURITY) -->
+  <!-- ======================================================== -->
+  <div id="modal-pos-login" style="display: none;" class="fixed inset-0 bg-slate-950/95 backdrop-blur-xl z-[9995] items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-800 rounded-3xl p-7 max-w-sm w-full shadow-2xl space-y-5 text-white">
+      <div class="flex items-center space-x-3">
+        <div class="w-11 h-11 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 text-xl">
+          <i class="fa-solid fa-key"></i>
+        </div>
+        <div>
+          <h3 class="text-base font-black text-white" id="pos-login-title">Staff PIN Required</h3>
+          <p class="text-[11px] text-slate-400" id="pos-login-subtitle">Enter your outlet Staff or Manager PIN to access POS</p>
+        </div>
+      </div>
+
+      <form onsubmit="submitPosLogin(event)" class="space-y-4">
+        <div>
+          <label class="block text-xs font-bold text-slate-300 mb-1.5">Store Passcode / PIN</label>
+          <input type="password" id="pos-login-pin" required inputmode="numeric" autocomplete="current-password" placeholder="Enter PIN" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-3 text-center text-lg tracking-widest font-mono text-white focus:outline-none focus:border-emerald-500">
+        </div>
+        <p id="pos-login-error" class="hidden text-xs font-bold text-rose-400 bg-rose-950/50 border border-rose-800/70 rounded-xl px-3 py-2"></p>
+        <button type="submit" id="btn-pos-login" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-black text-sm py-3 rounded-xl shadow-lg shadow-emerald-600/20 transition-all cursor-pointer active:scale-95">
+          Unlock POS Terminal
+        </button>
+        <button type="button" id="btn-pos-demo-enter" onclick="enterInteractiveDemo()" class="hidden w-full bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-700/50 font-bold text-xs py-2.5 rounded-xl transition-all cursor-pointer">
+          Enter Interactive Demo Mode
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ======================================================== -->
+  <!-- MANAGER PIN AUTHORIZATION MODAL (VOID / DELETE / OWNER) -->
+  <!-- ======================================================== -->
+  <div id="modal-manager-pin" style="display: none;" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[9996] items-center justify-center p-4">
+    <div class="bg-slate-900 border border-amber-500/30 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4 text-white">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center space-x-2.5">
+          <div class="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400">
+            <i class="fa-solid fa-shield-halved"></i>
+          </div>
+          <div>
+            <h4 class="font-black text-sm text-white">Manager PIN Required</h4>
+            <p class="text-[11px] text-slate-400">Required for voids, edits, or CFO reports</p>
+          </div>
+        </div>
+        <button type="button" onclick="closeManagerPinModal()" class="text-slate-400 hover:text-white cursor-pointer"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <form onsubmit="submitManagerPin(event)" class="space-y-3">
+        <input type="password" id="manager-elevate-pin" required inputmode="numeric" placeholder="Enter Manager PIN" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-4 py-2.5 text-center text-base tracking-widest font-mono text-white focus:outline-none focus:border-amber-500">
+        <p id="manager-pin-error" class="hidden text-xs font-bold text-rose-400 bg-rose-950/50 border border-rose-800/70 rounded-xl px-3 py-2"></p>
+        <div class="flex justify-end space-x-2">
+          <button type="button" onclick="closeManagerPinModal()" class="px-4 py-2 text-xs font-bold text-slate-400 hover:text-white rounded-xl cursor-pointer">Cancel</button>
+          <button type="submit" class="bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs px-4 py-2 rounded-xl cursor-pointer">Authorize</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- DEDICATED THERMAL RECEIPT PRINT WRAPPER FOR ESC/POS PRINTERS -->
   <div id="print-receipt-wrapper" style="display: none;"></div>
 
@@ -2078,6 +2149,6 @@
   <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col space-y-2 pointer-events-none"></div>
 
   <!-- JAVASCRIPT ENGINE -->
-  <script src="app.js?v=20261104_header_perfect_layout"></script>
+  <script src="app.js?v=20261203_security_hardening"></script>
 </body>
 </html>
